@@ -1302,6 +1302,31 @@ static int cdl_test_boom(lua_State *L) {
   return luaL_error(L, "boom %d (%s)", (int)lua_tointeger(L, 1), "x");
 }
 
+int cdl_test_fill_stat(lua_State *L) {
+  int prime = lua_toboolean(L, 1);
+  lua_settop(L, 0);
+  lua_createtable(L, 0, 13);
+  lua_pushinteger(L, 1);
+  lua_setfield(L, -2, "st_dev");
+  lua_pushinteger(L, 42);
+  lua_setfield(L, -2, "st_ino");
+  lua_pushinteger(L, 33188);
+  lua_setfield(L, -2, "st_mode");
+  lua_pushinteger(L, 1);
+  lua_setfield(L, -2, "st_nlink");
+  lua_pushinteger(L, 5);
+  lua_setfield(L, -2, "st_size");
+  lua_pushinteger(L, (lua_Integer)1795651201LL);
+  lua_setfield(L, -2, "st_mtime");
+  lua_pushinteger(L, (lua_Integer)1795651200LL);
+  lua_setfield(L, -2, "st_ctime");
+  if (prime) {
+    lua_pushstring(L, "PosixStat");
+    lua_settop(L, -2);
+  }
+  return 1;
+}
+
 int cdl_test_error_round(lua_State *L, int n) {
   int i;
   for (i = 0; i < n; i++) {

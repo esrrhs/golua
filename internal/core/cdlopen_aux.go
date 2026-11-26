@@ -602,7 +602,7 @@ func cdlSetFieldNoMT(L *State, t *Table, ts *TString, val *Value) {
 	invalidateTMcache(t)
 }
 
-func cdlDecodePurePush(L *State, op *C.cdl_Op, dst *Value) bool {
+func cdlDecodePurePush(_ *State, op *C.cdl_Op, dst *Value, keys *[cdlStrCacheSize]*TString) bool {
 	switch op.op {
 	case C.CDL_OP_PUSHINT:
 		dst.i = int64(op.i)
@@ -634,7 +634,7 @@ func cdlDecodePurePush(L *State, op *C.cdl_Op, dst *Value) bool {
 		dst.i = 0
 		return true
 	case C.CDL_OP_PUSHCACHEDSTR:
-		ts := L.cBridge.strObjs[int(op.a)&(cdlStrCacheSize-1)]
+		ts := keys[int(op.a)&(cdlStrCacheSize-1)]
 		setsvalue(dst, ts)
 		return true
 	}
@@ -650,6 +650,15 @@ func cdlFlushTape(L *State, p *C.lua_State) {
 	}
 	p.op_len = 0
 	p.synced = 0
+	// Interning an arena key updates the live short-string cache. Ops
+	// already on this tape named the slot's previous string, so reads
+	// below use the copy taken before any of those updates. st_mode and
+	// st_ctime share a slot; without the copy the later key is stored
+	// under the earlier name.
+	var keySnap [cdlStrCacheSize]*TString
+	if L.cBridge != nil {
+		keySnap = L.cBridge.strObjs
+	}
 	ops := unsafe.Slice(&p.tape[0], nops)
 	for idx := 0; idx < nops; idx++ {
 		op := &ops[idx]
@@ -682,7 +691,7 @@ func cdlFlushTape(L *State, p *C.lua_State) {
 			setpvalue(&L.stack[L.top], op.p)
 			L.top++
 		case C.CDL_OP_PUSHCACHEDSTR:
-			ts := L.cBridge.strObjs[int(op.a)&(cdlStrCacheSize-1)]
+			ts := keySnap[int(op.a)&(cdlStrCacheSize-1)]
 			L.checkStack(1)
 			setsvalue(&L.stack[L.top], ts)
 			L.top++
@@ -709,18 +718,19 @@ func cdlFlushTape(L *State, p *C.lua_State) {
 		case C.CDL_OP_CREATETABLE:
 			L.CreateTable(int(op.a), int(op.i))
 			t := hvalue(&L.stack[L.top-1])
-			tblAbsIdx := L.top - L.ci.funcIdx
+			// C absolute index of the new table: one value per slot above ci.func.
+			tblAbsIdx := L.top - L.ci.funcIdx - 1
 			for idx+2 < nops {
 				op2 := &ops[idx+2]
 				if int(op2.a) == tblAbsIdx {
 					var fv Value
-					if op2.op == C.CDL_OP_SETFIELD_CACHED && cdlDecodePurePush(L, &ops[idx+1], &fv) {
-						ts := L.cBridge.strObjs[int(op2.i)&(cdlStrCacheSize-1)]
+					if op2.op == C.CDL_OP_SETFIELD_CACHED && cdlDecodePurePush(L, &ops[idx+1], &fv, &keySnap) {
+						ts := keySnap[int(op2.i)&(cdlStrCacheSize-1)]
 						luaH_setShortStrNoMT(L, t, ts, &fv)
 						idx += 2
 						continue
 					}
-					if (op2.op == C.CDL_OP_RAWSETI || op2.op == C.CDL_OP_SETI) && cdlDecodePurePush(L, &ops[idx+1], &fv) {
+					if (op2.op == C.CDL_OP_RAWSETI || op2.op == C.CDL_OP_SETI) && cdlDecodePurePush(L, &ops[idx+1], &fv, &keySnap) {
 						n := int64(op2.i)
 						if uint64(n)-1 < uint64(t.sizearray) {
 							t.array[n-1] = fv
@@ -734,8 +744,8 @@ func cdlFlushTape(L *State, p *C.lua_State) {
 				if idx+3 < nops && ops[idx+1].op == C.CDL_OP_PUSHCACHEDSTR &&
 					ops[idx+3].op == C.CDL_OP_RAWSET && int(ops[idx+3].a) == tblAbsIdx {
 					var fv Value
-					if cdlDecodePurePush(L, &ops[idx+2], &fv) {
-						ts := L.cBridge.strObjs[int(ops[idx+1].a)&(cdlStrCacheSize-1)]
+					if cdlDecodePurePush(L, &ops[idx+2], &fv, &keySnap) {
+						ts := keySnap[int(ops[idx+1].a)&(cdlStrCacheSize-1)]
 						luaH_setShortStrNoMT(L, t, ts, &fv)
 						idx += 3
 						continue
@@ -757,7 +767,7 @@ func cdlFlushTape(L *State, p *C.lua_State) {
 			}
 			L.top--
 		case C.CDL_OP_SETFIELD_CACHED:
-			ts := L.cBridge.strObjs[int(op.i)&(cdlStrCacheSize-1)]
+			ts := keySnap[int(op.i)&(cdlStrCacheSize-1)]
 			t := hvalue(&L.stack[L.ci.funcIdx+int(op.a)])
 			cdlSetFieldNoMT(L, t, ts, &L.stack[L.top-1])
 			L.top--
@@ -769,7 +779,7 @@ func cdlFlushTape(L *State, p *C.lua_State) {
 		case C.CDL_OP_SETI:
 			L.SetI(int(op.a), int64(op.i))
 		case C.CDL_OP_SETGLOBAL_CACHED:
-			ts := L.cBridge.strObjs[int(op.i)&(cdlStrCacheSize-1)]
+			ts := keySnap[int(op.i)&(cdlStrCacheSize-1)]
 			gt := L.rawGetRegistryGlobals()
 			cdlSetFieldNoMT(L, gt, ts, &L.stack[L.top-1])
 			L.top--

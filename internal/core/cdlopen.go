@@ -881,6 +881,9 @@ func cdl_setfield_slow(p *C.lua_State, idx C.int, k *C.char) {
 }
 func lua_setfield(p *C.lua_State, idx C.int, k *C.char) { cdl_setfield_slow(p, idx, k) }
 
+// cdlTestFillStatPtr is the C function behind TestCBridgeSetFieldCacheAlias.
+func cdlTestFillStatPtr() unsafe.Pointer { return unsafe.Pointer(C.cdl_test_fill_stat) }
+
 //export cdl_seti_slow
 func cdl_seti_slow(p *C.lua_State, idx C.int, n C.lua_Integer) {
 	L := stateOf(p)
