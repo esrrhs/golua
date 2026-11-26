@@ -232,12 +232,7 @@ func setnodevector(L *State, t *Table, size uint32) {
 			luaG_runerror(L, "table overflow")
 		}
 		size = uint32(twoto(byte(lsize)))
-		t.nodes = make([]node, size)
-		for i := range t.nodes {
-			t.nodes[i].next = 0
-			setnilkey(&t.nodes[i])
-			setnilvalue(&t.nodes[i].val)
-		}
+		t.nodes = make([]node, size) /* zeroed node already has LUA_VNIL key/val and next == 0 */
 		t.lsizenode = byte(lsize)
 		t.lastfree = int(size) /* all positions are free */
 	}
@@ -259,6 +254,15 @@ func getfreepos(t *Table) int {
 	return -1 /* could not find a free place */
 }
 
+// smallTableAlloc co-allocates a small Table header together with inline
+// array and hash backing storage in a single heap object instead of 2–3
+// separate mallocgc calls on packet/tuple/object table creation.
+type smallTableAlloc struct {
+	t     Table
+	arr   [8]Value
+	nodes [8]node
+}
+
 // luaH_new creates a new table (ltable.c).
 func luaH_new(L *State) *Table {
 	t := &Table{}
@@ -266,10 +270,87 @@ func luaH_new(L *State) *Table {
 		t.setStateID(L.g.id)
 	}
 	t.flags = ^byte(0) /* cast_byte(~0) */
-	t.array = nil
-	t.sizearray = 0
-	setnodevector(L, t, 0)
+	setdummy(t)
 	return t
+}
+
+// luaH_newSized creates a new table with preallocated array/hash capacity
+// when narr <= 8 && nrec <= 8 (infallible sizes), using a single allocation.
+func luaH_newSized(L *State, narr, nrec uint32) *Table {
+	if narr == 0 && nrec == 0 {
+		return luaH_new(L)
+	}
+	if narr <= 8 && nrec <= 8 {
+		a := &smallTableAlloc{}
+		t := &a.t
+		if L != nil && L.g != nil {
+			t.setStateID(L.g.id)
+		}
+		t.flags = ^byte(0)
+		if narr > 0 {
+			t.array = a.arr[:narr]
+			t.sizearray = narr
+		}
+		if nrec == 0 {
+			setdummy(t)
+		} else {
+			var lsize byte
+			switch {
+			case nrec <= 1:
+				lsize = 0
+			case nrec <= 2:
+				lsize = 1
+			case nrec <= 4:
+				lsize = 2
+			default:
+				lsize = 3
+			}
+			sz := 1 << lsize
+			t.nodes = a.nodes[:sz]
+			t.lsizenode = lsize
+			t.lastfree = sz
+		}
+		return t
+	}
+	return nil
+}
+
+// luaH_setShortStrNoMT sets t[key] = *val on a table known to have metatable == nil.
+func luaH_setShortStrNoMT(L *State, t *Table, key *TString, val *Value) {
+	if !isdummy(t) {
+		nodes := t.nodes
+		mp := int(key.hash) & ((1 << t.lsizenode) - 1)
+		keyp := unsafe.Pointer(key)
+		nd := &nodes[mp]
+		if nd.keytt == LUA_VNIL {
+			nd.keytt = shrstrKeytt
+			nd.kp = keyp
+			nd.val = *val
+			t.flags = 0
+			t.modeCached = false
+			if t.isMT {
+				syncMetatableUsers(t)
+			}
+			return
+		}
+		for n := mp; ; {
+			cur := &nodes[n]
+			if cur.keytt == shrstrKeytt && (cur.kp == keyp || luaS_eqshrstr((*TString)(cur.kp), key)) {
+				cur.val = *val
+				return
+			}
+			nx := cur.next
+			if nx == 0 {
+				break
+			}
+			n += int(nx)
+		}
+	}
+	var kv Value
+	setsvalue(&kv, key)
+	slot := luaH_newkey(L, t, &kv)
+	*slot = *val
+	invalidateTMcache(t)
 }
 
 // invalidateTMcache invalidates the metamethod cache (ltable.h: flags = 0).
@@ -295,8 +376,6 @@ func luaH_resize(L *State, t *Table, nasize uint32, nhsize uint32) {
 	oldArray := t.array
 	oldASize := t.sizearray
 	oldNodes := t.nodes
-	oldLastFree := t.lastfree
-	oldLsizenode := t.lsizenode
 	oldHSize := allocsizenode(t)
 
 	if nasize > oldASize { /* array part must grow? */
@@ -306,12 +385,12 @@ func luaH_resize(L *State, t *Table, nasize uint32, nhsize uint32) {
 		t.sizearray = nasize
 	}
 
-	/* create new hash part with appropriate size */
-	newt := &Table{}
-	setnodevector(L, newt, nhsize)
-	t.nodes, newt.nodes = newt.nodes, oldNodes
-	t.lsizenode, newt.lsizenode = newt.lsizenode, oldLsizenode
-	t.lastfree, newt.lastfree = newt.lastfree, oldLastFree
+	/* create new hash part with appropriate size (stack-local temp preserves t on overflow error) */
+	var newt Table
+	setnodevector(L, &newt, nhsize)
+	t.nodes = newt.nodes
+	t.lsizenode = newt.lsizenode
+	t.lastfree = newt.lastfree
 	/* Preserve self-metatable mode cache while t.nodes is being rebuilt. */
 	t.flags = oldFlags
 	t.cachedMode = oldCachedMode
@@ -339,8 +418,8 @@ func luaH_resize(L *State, t *Table, nasize uint32, nhsize uint32) {
 	if oldHSize > 0 {
 		for j := oldHSize - 1; j >= 0; j-- {
 			var k Value
-			getnodekey(&k, &newt.nodes[j])
-			v := checkSlot(&newt.nodes[j].val)
+			getnodekey(&k, &oldNodes[j])
+			v := checkSlot(&oldNodes[j].val)
 			if !ttisnil(v) && !ttisnil(&k) && !ttisdeadkey(&k) {
 				val := slotVal(v)
 				if !ttisnil(&val) {
@@ -658,7 +737,7 @@ func luaH_setval(L *State, t *Table, key, value *Value) {
 	slot := luaH_set(L, t, key)
 	t.modeCached = false
 	if mode == 0 && !ttisnil(value) && value.tt&BIT_WEAK == 0 && !t.isMT {
-		*slot = *value
+		setobj(slot, value)
 		if key.tt&BIT_ISCOLLECTABLE != 0 && ttypetag(key) != LUA_VSHRSTR && len(t.nodes) > 0 {
 			luaH_strengthenSlotKey(t, slot)
 		}
@@ -699,7 +778,7 @@ func luaH_setvalSlow(t *Table, slot, value *Value, mode byte) {
 // luaH_setSlotVal writes value into an already-located non-empty slot of t.
 func luaH_setSlotVal(t *Table, slot, value *Value) {
 	if t.metatable == nil && !t.isMT && uint8(value.tt-1) < BIT_WEAK-1 {
-		*slot = *value
+		setobj(slot, value)
 	} else {
 		luaH_setSlotValSlow(t, slot, value)
 	}

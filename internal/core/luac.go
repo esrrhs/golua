@@ -422,13 +422,13 @@ func (c *luac) printCode(f *Proto) {
 	n := f.sizecode /* C: n=f->sizecode */
 	for pc := 0; pc < n; pc++ {
 		i := code[pc]
-		op := i.Op
-		a := i.A
-		b := i.B
-		carg := i.C
-		ax := i.A /* Ax stored in A for iAx */
-		bx := i.B
-		sbx := sBx(i.B)
+		op := i.Op()
+		a := i.A()
+		b := i.B()
+		carg := i.C()
+		ax := i.Ax()
+		bx := i.Bx()
+		sbx := i.sBx()
 		line := luaG_getfuncline(f, pc)
 		fmt.Fprintf(c.out, "\t%d\t", pc+1)
 		if line > 0 {

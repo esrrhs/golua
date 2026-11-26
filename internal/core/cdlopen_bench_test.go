@@ -56,11 +56,50 @@ static int l_table_fields(lua_State *L) {
   return 0;
 }
 
+/* Simulates a legacy C network .so receiving n packets in a batch and
+   invoking a Lua handler per packet with unpacked header + body fields. */
+static int l_recv_packets(lua_State *L) {
+  lua_Integer n = lua_tointeger(L, 1);
+  lua_Integer total = 0;
+  lua_Integer i;
+  for (i = 1; i <= n; i++) {
+    lua_getglobal(L, "on_packet");
+    lua_pushinteger(L, 1001 + (i & 7));       /* cmd */
+    lua_pushinteger(L, 500000 + i);           /* uid */
+    lua_createtable(L, 2, 6);
+    lua_pushinteger(L, i);
+    lua_setfield(L, -2, "seq");
+    lua_pushinteger(L, i * 10);
+    lua_setfield(L, -2, "ts");
+    lua_pushboolean(L, (i & 1) != 0);
+    lua_setfield(L, -2, "urgent");
+    lua_pushnumber(L, 1.5 * (double)(i & 15));
+    lua_setfield(L, -2, "score");
+    lua_pushlstring(L, " room_alpha_01 ", 15);
+    lua_setfield(L, -2, "room");
+    lua_pushstring(L, "payload_tag");
+    lua_setfield(L, -2, "tag");
+    lua_pushinteger(L, i + 1);
+    lua_rawseti(L, -2, 1);
+    lua_pushinteger(L, i + 2);
+    lua_rawseti(L, -2, 2);
+    if (lua_pcall(L, 3, 1, 0) == LUA_OK) {
+      total += lua_tointeger(L, -1);
+      lua_pop(L, 1);
+    } else {
+      lua_pop(L, 1);
+    }
+  }
+  lua_pushinteger(L, total);
+  return 1;
+}
+
 static const luaL_Reg bench_funcs[] = {
   {"inc", l_inc},
   {"str_roundtrip", l_str_roundtrip},
   {"str_new", l_str_new},
   {"table_fields", l_table_fields},
+  {"recv_packets", l_recv_packets},
   {NULL, NULL}
 };
 
@@ -203,6 +242,39 @@ func BenchmarkCTableFields(b *testing.B) {
 		for i = 1, 100000 do
 			tf(t)
 		end
+	`, "=bench"); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		benchCall(b, L)
+	}
+}
+
+// BenchmarkCRecvPacketDispatch measures a realistic C network .so receiving
+// 1,000 packets and calling back into Lua per packet (~25 C API calls/packet).
+func BenchmarkCRecvPacketDispatch(b *testing.B) {
+	dir := b.TempDir()
+	buildBenchCExt(b, dir, "cbench", cBenchModSrc)
+
+	L := NewState()
+	defer L.Close()
+	L.OpenLibs()
+	setup := "package.cpath = " + quoteLuaString(filepath.Join(dir, "?.so")) + "\n" +
+		"cbench = require('cbench')\n" +
+		`function on_packet(cmd, uid, pkt)
+			if pkt.urgent then
+				return cmd + pkt.seq + pkt[1] + pkt[2]
+			end
+			return cmd + pkt.ts
+		end` + "\n"
+	if err := L.DoString(setup); err != nil {
+		b.Fatal(err)
+	}
+	if err := L.LoadString(`
+		local recv = cbench.recv_packets
+		local sum = recv(1000)
+		assert(sum > 0)
 	`, "=bench"); err != nil {
 		b.Fatal(err)
 	}

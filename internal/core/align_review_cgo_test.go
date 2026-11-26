@@ -220,3 +220,209 @@ int luaopen_extalign(lua_State *L) {
 		t.Fatal(err)
 	}
 }
+
+func TestCBridgeVirtualStackAndTapeEdgeCases(t *testing.T) {
+	cc, err := exec.LookPath("cc")
+	if err != nil {
+		t.Skip("no C compiler in PATH")
+	}
+	dir := t.TempDir()
+	csrc := `#include <string.h>
+#include "lua.h"
+#include "lauxlib.h"
+
+/* 1. Snapshot invalidation on in-call mutation + nested lua_next + early abort */
+static int l_snap_and_iter(lua_State *L) {
+  lua_Integer a, b, sum = 0;
+  /* First read populates snapshot (or uses entry snapshot) */
+  lua_getfield(L, 1, "a");
+  a = lua_tointeger(L, -1);
+  lua_pop(L, 1);
+
+  /* Mutate 'a' and add 'c', then immediately read back in the SAME C call */
+  lua_pushinteger(L, a + 100);
+  lua_setfield(L, 1, "a");
+  lua_pushinteger(L, 77);
+  lua_setfield(L, 1, "c");
+
+  lua_getfield(L, 1, "a");
+  a = lua_tointeger(L, -1);
+  lua_getfield(L, 1, "c");
+  b = lua_tointeger(L, -1);
+  lua_pop(L, 2);
+
+  /* Early-abort lua_next via lua_pop(L, 2), then full nested iteration */
+  lua_pushnil(L);
+  if (lua_next(L, 1) != 0) {
+    lua_pop(L, 2);
+  }
+
+  lua_pushnil(L);
+  while (lua_next(L, 1) != 0) {
+    if (lua_istable(L, -1)) {
+      lua_pushnil(L);
+      while (lua_next(L, -2) != 0) {
+        if (lua_isinteger(L, -1)) sum += lua_tointeger(L, -1);
+        lua_pop(L, 1);
+      }
+    } else if (lua_isinteger(L, -1)) {
+      sum += lua_tointeger(L, -1);
+    }
+    lua_pop(L, 1);
+  }
+
+  lua_pushinteger(L, a);
+  lua_pushinteger(L, b);
+  lua_pushinteger(L, sum);
+  return 3;
+}
+
+/* 2. Tape overflow (> 300 ops without slow call) + rawset fusion + long strings */
+static int l_tape_overflow(lua_State *L) {
+  int i;
+  char longbuf[64];
+  lua_createtable(L, 8, 8);
+  for (i = 1; i <= 200; i++) {
+    lua_pushinteger(L, i * 3);
+    lua_rawseti(L, -2, i);
+  }
+  lua_pushstring(L, "k_short");
+  lua_pushinteger(L, 999);
+  lua_rawset(L, -3);
+  /* Overwrite same key via setfield */
+  lua_pushinteger(L, 1001);
+  lua_setfield(L, -2, "k_short");
+
+  memset(longbuf, 'x', 52);
+  longbuf[52] = '\0';
+  lua_pushlstring(L, longbuf, 52);
+  lua_setfield(L, -2, "k_long");
+  return 1;
+}
+
+/* 3. Nested C -> pcall -> Lua (mutates _G + calls inner C) -> outer C reads updated _G */
+static int l_inner(lua_State *L) {
+  lua_Integer v = luaL_checkinteger(L, 1);
+  lua_pushinteger(L, v * 2);
+  return 1;
+}
+
+static int l_outer_pcall(lua_State *L) {
+  lua_Integer before, after, ret;
+  lua_getglobal(L, "g_dyn");
+  before = lua_tointeger(L, -1);
+  lua_pop(L, 1);
+
+  lua_getglobal(L, "step_fn");
+  lua_pushinteger(L, before);
+  if (lua_pcall(L, 1, 1, 0) != LUA_OK) {
+    return lua_error(L);
+  }
+  ret = lua_tointeger(L, -1);
+  lua_pop(L, 1);
+
+  /* Must observe updated _G.g_dyn after pcall! */
+  lua_getglobal(L, "g_dyn");
+  after = lua_tointeger(L, -1);
+  lua_pop(L, 1);
+
+  lua_pushinteger(L, before);
+  lua_pushinteger(L, ret);
+  lua_pushinteger(L, after);
+  return 3;
+}
+
+/* 4. Metatable __index / __newindex must NEVER be bypassed */
+static int l_mt_respect(lua_State *L) {
+  lua_Integer v;
+  lua_getfield(L, 1, "virt");
+  v = lua_tointeger(L, -1);
+  lua_pop(L, 1);
+  lua_pushinteger(L, v + 5);
+  lua_setfield(L, 1, "out");
+  lua_pushinteger(L, v);
+  return 1;
+}
+
+static const luaL_Reg funcs[] = {
+  {"snap_and_iter", l_snap_and_iter},
+  {"tape_overflow", l_tape_overflow},
+  {"inner", l_inner},
+  {"outer_pcall", l_outer_pcall},
+  {"mt_respect", l_mt_respect},
+  {NULL, NULL}
+};
+
+int luaopen_cbridge_edge(lua_State *L) {
+  luaL_newlib(L, funcs);
+  return 1;
+}
+`
+	cfile := filepath.Join(dir, "cbridge_edge.c")
+	sofile := filepath.Join(dir, "cbridge_edge.so")
+	if err := os.WriteFile(cfile, []byte(csrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	inc, err := filepath.Abs("../../include")
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"-O2", "-shared", "-fPIC", "-I" + inc, "-o", sofile, cfile}
+	if hasUndefinedDynamicLookup() {
+		args = append(args, "-undefined", "dynamic_lookup")
+	}
+	if out, err := exec.Command(cc, args...).CombinedOutput(); err != nil {
+		t.Fatalf("compile cbridge_edge.c failed (%v): %s", err, out)
+	}
+
+	L := NewState()
+	defer L.Close()
+	L.OpenLibs()
+	if err := L.DoString("package.cpath = " + quoteLuaString(filepath.Join(dir, "?.so"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := L.DoString(`
+		local m = require("cbridge_edge")
+
+		-- 1. Snapshot mutation invalidation + nested lua_next
+		local t = { a = 10, sub = { 1, 2, 3, x = 4 } }
+		local a, c, sum = m.snap_and_iter(t)
+		assert(a == 110 and c == 77, string.format("a=%s c=%s", tostring(a), tostring(c)))
+		assert(sum == 110 + 77 + 1 + 2 + 3 + 4, "bad sum: " .. tostring(sum))
+
+		-- 2. Tape overflow + rawset fusion + overwrite + long string GC
+		for round = 1, 5 do
+			local big = m.tape_overflow()
+			assert(#big == 200 and big[1] == 3 and big[200] == 600)
+			assert(big.k_short == 1001)
+			assert(#big.k_long == 52 and big.k_long == string.rep("x", 52))
+		end
+		collectgarbage("collect")
+
+		-- 3. Nested C -> pcall -> Lua -> inner C + _G cache refresh
+		_G.g_dyn = 21
+		function _G.step_fn(x)
+			_G.g_dyn = x + 9
+			return m.inner(_G.g_dyn)
+		end
+		for round = 1, 3 do
+			local b0, r0, a0 = m.outer_pcall()
+			assert(a0 == b0 + 9 and r0 == a0 * 2)
+		end
+
+		-- 4. Metatable __index / __newindex respected
+		local sink = {}
+		local proxy = setmetatable({}, {
+			__index = function(_, k)
+				if k == "virt" then return 42 end
+			end,
+			__newindex = function(_, k, v)
+				sink[k] = v * 10
+			end,
+		})
+		assert(m.mt_respect(proxy) == 42)
+		assert(sink.out == 470)
+	`); err != nil {
+		t.Fatal(err)
+	}
+}

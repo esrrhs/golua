@@ -134,11 +134,11 @@ func (L *State) statePtr() *C.lua_State {
 
 //go:noinline
 func (L *State) statePtrSlow() *C.lua_State {
-	/* The block is LUA_EXTRASPACE bytes followed by the id:
+	/* The block is LUA_EXTRASPACE bytes followed by struct lua_State:
 	   'lua_getextraspace' hands C the bytes *before* the pointer it
 	   was given, and PUC-Lua really does keep them there, so they
 	   have to exist and be addressable. */
-	size := unsafe.Sizeof(uintptr(0))
+	size := unsafe.Sizeof(C.struct_lua_State{})
 	base := C.malloc(C.size_t(luaExtraSpace) + C.size_t(size))
 	if base == nil {
 		panic("lua: out of memory for a lua_State handle")
@@ -150,24 +150,40 @@ func (L *State) statePtrSlow() *C.lua_State {
 	block := unsafe.Pointer(uintptr(base) + luaExtraSpace)
 	tok := &cstateBlock{base: base, g: L.g}
 	tok.id = registerState(L)
-	*(*uintptr)(block) = tok.id
+	cp := (*C.lua_State)(block)
+	cp.id = C.uintptr_t(tok.id)
+	if L.cBridge == nil {
+		L.cBridge = &cBridgeCache{}
+	}
 	L.cstateBase = base
 	L.cstateTok = tok
 	atomic.StorePointer(&L.cstate, block)
 	cstateLive.Add(1)
 	L.g.trackCState(tok)
 	runtime.AddCleanup(L, func(t *cstateBlock) { t.release() }, tok)
-	return (*C.lua_State)(block)
+	return cp
 }
 
-func stateOf(p *C.lua_State) *State {
+func stateOfRaw(p *C.lua_State) *State {
 	if p != nil {
-		id := *(*uintptr)(unsafe.Pointer(p))
+		id := uintptr(p.id)
 		if L := stateActiveCache[id&stateCacheMask].Load(); L != nil && atomic.LoadPointer(&L.cstate) == unsafe.Pointer(p) {
 			return L
 		}
 	}
 	return stateOfSlow(p)
+}
+
+func stateOf(p *C.lua_State) *State {
+	L := stateOfRaw(p)
+	if p != nil {
+		if p.op_len > 0 {
+			cdlFlushTape(L, p)
+		} else if p.synced != 0 {
+			p.synced = 0
+		}
+	}
+	return L
 }
 
 //go:noinline
@@ -216,6 +232,17 @@ func cgoEnterState(L *State, p *C.lua_State) (uintptr, *State) {
 	return slot, prev
 }
 
+func cdlLeaveCFunc(L *State, p *C.lua_State, slot uintptr, prev *State, wasActive C.int) {
+	p.active = wasActive
+	p.synced = 0
+	p.snap_count = 0
+	p.iter_depth = 0
+	if L.cBridge != nil && L.cBridge.snapCount > 0 {
+		L.cBridge.clearSnaps()
+	}
+	cgoLeaveFunc(L, slot, prev)
+}
+
 func cFunc(f unsafe.Pointer) GoFunc {
 	return func(L *State) int {
 		// Entering C from a synchronous coroutine has to happen on the
@@ -227,8 +254,45 @@ func cFunc(f unsafe.Pointer) GoFunc {
 		}
 		p := L.statePtr()
 		slot, prev := cgoEnterState(L, p)
-		defer cgoLeaveFunc(L, slot, prev)
-		return callCFunction(f, p)
+		wasActive := p.active
+		p.active = 1
+		cdlSyncOut(L, p)
+		defer cdlLeaveCFunc(L, p, slot, prev, wasActive)
+		n := callCFunction(f, p)
+		if nops := p.op_len; nops > 0 {
+			if nops == 1 && L.top < len(L.stack) {
+				op := &p.tape[0]
+				switch op.op {
+				case C.CDL_OP_PUSHINT:
+					p.op_len = 0
+					setivalue(&L.stack[L.top], int64(op.i))
+					L.top++
+					return n
+				case C.CDL_OP_PUSHNUM:
+					p.op_len = 0
+					v := &L.stack[L.top]
+					v.i = int64(op.i)
+					v.tt = LUA_VNUMFLT
+					if v.p != nil {
+						v.p = nil
+					}
+					L.top++
+					return n
+				case C.CDL_OP_PUSHBOOL:
+					p.op_len = 0
+					setbvalue(&L.stack[L.top], op.a != 0)
+					L.top++
+					return n
+				case C.CDL_OP_PUSHNIL:
+					p.op_len = 0
+					setnilvalue(&L.stack[L.top])
+					L.top++
+					return n
+				}
+			}
+			cdlFlushTape(L, p)
+		}
+		return n
 	}
 }
 
@@ -251,102 +315,120 @@ func cBool(b bool) C.int {
 }
 
 // ---------------------------------------------------------------------
-// stack
+// stack & sync callbacks (fast paths live in cdlbridge.c)
 // ---------------------------------------------------------------------
 
-//export lua_gettop
-func lua_gettop(p *C.lua_State) C.int { return C.int(stateOf(p).GetTop()) }
+//export cdl_sync_cb
+func cdl_sync_cb(p *C.lua_State) {
+	L := stateOf(p)
+	cdlSyncOut(L, p)
+}
 
-//export lua_settop
-func lua_settop(p *C.lua_State, idx C.int) { stateOf(p).SetTop(int(idx)) }
+//export cdl_flush_sync_cb
+func cdl_flush_sync_cb(p *C.lua_State) {
+	L := stateOf(p)
+	cdlSyncOut(L, p)
+}
 
-//export lua_absindex
-func lua_absindex(p *C.lua_State, idx C.int) C.int { return C.int(stateOf(p).AbsIndex(int(idx))) }
+//export cdl_gettop_slow
+func cdl_gettop_slow(p *C.lua_State) C.int { return C.int(stateOf(p).GetTop()) }
+func lua_gettop(p *C.lua_State) C.int      { return cdl_gettop_slow(p) }
 
-//export lua_checkstack
-func lua_checkstack(p *C.lua_State, n C.int) C.int { return cBool(stateOf(p).CheckStack(int(n))) }
+//export cdl_settop_slow
+func cdl_settop_slow(p *C.lua_State, idx C.int) {
+	L := stateOf(p)
+	L.SetTop(int(idx))
+	cdlSyncOut(L, p)
+}
+func lua_settop(p *C.lua_State, idx C.int) { cdl_settop_slow(p, idx) }
 
-//export lua_rotate
-func lua_rotate(p *C.lua_State, idx, n C.int) { stateOf(p).Rotate(int(idx), int(n)) }
+//export cdl_absindex_slow
+func cdl_absindex_slow(p *C.lua_State, idx C.int) C.int { return C.int(stateOf(p).AbsIndex(int(idx))) }
+func lua_absindex(p *C.lua_State, idx C.int) C.int      { return cdl_absindex_slow(p, idx) }
 
-//export lua_copy
-func lua_copy(p *C.lua_State, from, to C.int) { stateOf(p).Copy(int(from), int(to)) }
+//export cdl_checkstack_slow
+func cdl_checkstack_slow(p *C.lua_State, n C.int) C.int {
+	L := stateOf(p)
+	ok := cBool(L.CheckStack(int(n)))
+	cdlSyncOut(L, p)
+	return ok
+}
+func lua_checkstack(p *C.lua_State, n C.int) C.int { return cdl_checkstack_slow(p, n) }
 
-//export lua_pop
-func lua_pop(p *C.lua_State, n C.int) { stateOf(p).SetTop(-int(n) - 1) }
+//export cdl_rotate_slow
+func cdl_rotate_slow(p *C.lua_State, idx, n C.int) {
+	L := stateOf(p)
+	L.Rotate(int(idx), int(n))
+	cdlSyncOut(L, p)
+}
+func lua_rotate(p *C.lua_State, idx, n C.int) { cdl_rotate_slow(p, idx, n) }
 
-//export lua_insert
-func lua_insert(p *C.lua_State, idx C.int) { stateOf(p).Rotate(int(idx), 1) }
+//export cdl_copy_slow
+func cdl_copy_slow(p *C.lua_State, from, to C.int) {
+	L := stateOf(p)
+	L.Copy(int(from), int(to))
+	cdlSyncOut(L, p)
+}
+func lua_copy(p *C.lua_State, from, to C.int) { cdl_copy_slow(p, from, to) }
 
-//export lua_remove
+func lua_pop(p *C.lua_State, n C.int)      { cdl_settop_slow(p, -n-1) }
+func lua_insert(p *C.lua_State, idx C.int) { cdl_rotate_slow(p, idx, 1) }
 func lua_remove(p *C.lua_State, idx C.int) {
 	L := stateOf(p)
 	L.Rotate(int(idx), -1)
 	L.Pop(1)
+	cdlSyncOut(L, p)
 }
 
 // ---------------------------------------------------------------------
 // types
 // ---------------------------------------------------------------------
 
-//export lua_type
-func lua_type(p *C.lua_State, idx C.int) C.int { return C.int(stateOf(p).Type(idxInt(idx))) }
+//export cdl_type_slow
+func cdl_type_slow(p *C.lua_State, idx C.int) C.int { return C.int(stateOf(p).Type(idxInt(idx))) }
+func lua_type(p *C.lua_State, idx C.int) C.int      { return cdl_type_slow(p, idx) }
 
-//export lua_typename
 func lua_typename(p *C.lua_State, tp C.int) *C.char { return internCStr(TypeName(int(tp))) }
-
-//export lua_isnil
-func lua_isnil(p *C.lua_State, idx C.int) C.int { return cBool(stateOf(p).IsNil(idxInt(idx))) }
-
-//export lua_isboolean
+func lua_isnil(p *C.lua_State, idx C.int) C.int     { return cBool(stateOf(p).IsNil(idxInt(idx))) }
 func lua_isboolean(p *C.lua_State, idx C.int) C.int { return cBool(stateOf(p).IsBoolean(idxInt(idx))) }
 
-//export lua_isnumber
-func lua_isnumber(p *C.lua_State, idx C.int) C.int { return cBool(stateOf(p).IsNumber(idxInt(idx))) }
+//export cdl_isnumber_slow
+func cdl_isnumber_slow(p *C.lua_State, idx C.int) C.int {
+	return cBool(stateOf(p).IsNumber(idxInt(idx)))
+}
+func lua_isnumber(p *C.lua_State, idx C.int) C.int { return cdl_isnumber_slow(p, idx) }
 
-//export lua_isinteger
 func lua_isinteger(p *C.lua_State, idx C.int) C.int { return cBool(stateOf(p).IsInteger(idxInt(idx))) }
-
-//export lua_isstring
-func lua_isstring(p *C.lua_State, idx C.int) C.int { return cBool(stateOf(p).IsString(idxInt(idx))) }
-
-//export lua_istable
-func lua_istable(p *C.lua_State, idx C.int) C.int { return cBool(stateOf(p).IsTable(idxInt(idx))) }
-
-//export lua_isthread
-func lua_isthread(p *C.lua_State, idx C.int) C.int { return cBool(stateOf(p).IsThread(idxInt(idx))) }
-
-//export lua_isuserdata
+func lua_isstring(p *C.lua_State, idx C.int) C.int  { return cBool(stateOf(p).IsString(idxInt(idx))) }
+func lua_istable(p *C.lua_State, idx C.int) C.int   { return cBool(stateOf(p).IsTable(idxInt(idx))) }
+func lua_isthread(p *C.lua_State, idx C.int) C.int  { return cBool(stateOf(p).IsThread(idxInt(idx))) }
 func lua_isuserdata(p *C.lua_State, idx C.int) C.int {
 	return cBool(stateOf(p).IsUserData(idxInt(idx)))
 }
-
-//export lua_islightuserdata
 func lua_islightuserdata(p *C.lua_State, idx C.int) C.int {
 	return cBool(stateOf(p).IsLightUserData(idxInt(idx)))
 }
-
-//export lua_isfunction
 func lua_isfunction(p *C.lua_State, idx C.int) C.int {
 	return cBool(stateOf(p).IsFunction(idxInt(idx)))
 }
 
-//export lua_iscfunction
-func lua_iscfunction(p *C.lua_State, idx C.int) C.int {
+//export cdl_iscfunction_slow
+func cdl_iscfunction_slow(p *C.lua_State, idx C.int) C.int {
 	return cBool(stateOf(p).IsGoFunction(idxInt(idx)))
 }
+func lua_iscfunction(p *C.lua_State, idx C.int) C.int { return cdl_iscfunction_slow(p, idx) }
 
-//export lua_isnone
 func lua_isnone(p *C.lua_State, idx C.int) C.int { return cBool(stateOf(p).IsNone(idxInt(idx))) }
-
-//export lua_isnoneornil
 func lua_isnoneornil(p *C.lua_State, idx C.int) C.int {
 	return cBool(stateOf(p).IsNoneOrNil(idxInt(idx)))
 }
 
 //export lua_rawequal
 func lua_rawequal(p *C.lua_State, a, b C.int) C.int {
-	return cBool(stateOf(p).RawEqual(idxInt(a), idxInt(b)))
+	L := stateOf(p)
+	res := cBool(L.RawEqual(idxInt(a), idxInt(b)))
+	cdlSyncOut(L, p)
+	return res
 }
 
 func idxInt(i C.int) int { return int(i) }
@@ -355,39 +437,53 @@ func idxInt(i C.int) int { return int(i) }
 // conversion
 // ---------------------------------------------------------------------
 
-//export lua_tonumberx
-func lua_tonumberx(p *C.lua_State, idx C.int, isnum *C.int) C.lua_Number {
-	n, ok := stateOf(p).ToNumber(idxInt(idx))
+//export cdl_tonumberx_slow
+func cdl_tonumberx_slow(p *C.lua_State, idx C.int, isnum *C.int) C.lua_Number {
+	L := stateOf(p)
+	n, ok := L.ToNumber(idxInt(idx))
 	if isnum != nil {
 		*isnum = cBool(ok)
 	}
+	cdlSyncOut(L, p)
 	return C.lua_Number(n)
 }
+func lua_tonumberx(p *C.lua_State, idx C.int, isnum *C.int) C.lua_Number {
+	return cdl_tonumberx_slow(p, idx, isnum)
+}
 
-//export lua_tointegerx
-func lua_tointegerx(p *C.lua_State, idx C.int, isnum *C.int) C.lua_Integer {
-	n, ok := stateOf(p).ToInteger(idxInt(idx))
+//export cdl_tointegerx_slow
+func cdl_tointegerx_slow(p *C.lua_State, idx C.int, isnum *C.int) C.lua_Integer {
+	L := stateOf(p)
+	n, ok := L.ToInteger(idxInt(idx))
 	if isnum != nil {
 		*isnum = cBool(ok)
 	}
+	cdlSyncOut(L, p)
 	return C.lua_Integer(n)
 }
+func lua_tointegerx(p *C.lua_State, idx C.int, isnum *C.int) C.lua_Integer {
+	return cdl_tointegerx_slow(p, idx, isnum)
+}
 
-//export lua_toboolean
-func lua_toboolean(p *C.lua_State, idx C.int) C.int { return cBool(stateOf(p).ToBoolean(idxInt(idx))) }
+//export cdl_toboolean_slow
+func cdl_toboolean_slow(p *C.lua_State, idx C.int) C.int {
+	L := stateOf(p)
+	res := cBool(L.ToBoolean(idxInt(idx)))
+	cdlSyncOut(L, p)
+	return res
+}
+func lua_toboolean(p *C.lua_State, idx C.int) C.int { return cdl_toboolean_slow(p, idx) }
 
-//export lua_tolstring
-func lua_tolstring(p *C.lua_State, idx C.int, l *C.size_t) *C.char {
+//export cdl_tolstring_slow
+func cdl_tolstring_slow(p *C.lua_State, idx C.int, l *C.size_t) *C.char {
 	L := stateOf(p)
 	v := index2value(L, idxInt(idx))
 	if !ttisstring(v) {
-		/* PUC-Lua answers NULL for anything it cannot convert, and an
-		   extension tests for it: lpeg's 'val2str' uses NULL to tell a
-		   rule named by a string from one named by a table. */
 		if !cvt2str(v) {
 			if l != nil {
 				*l = 0
 			}
+			cdlSyncOut(L, p)
 			return nil
 		}
 		luaO_tostring(L, v) /* as PUC-Lua does: the slot becomes a string */
@@ -396,7 +492,12 @@ func lua_tolstring(p *C.lua_State, idx C.int, l *C.size_t) *C.char {
 	if l != nil {
 		*l = C.size_t(len(ts.val))
 	}
-	return (*C.char)(tsCStr(ts))
+	ret := (*C.char)(tsCStr(ts))
+	cdlSyncOut(L, p)
+	return ret
+}
+func lua_tolstring(p *C.lua_State, idx C.int, l *C.size_t) *C.char {
+	return cdl_tolstring_slow(p, idx, l)
 }
 
 // tsCStr answers a NUL-terminated copy of a Lua string, which is what C
@@ -434,37 +535,39 @@ func freeTStringC(t *TString) {
 	cgoFree(p)
 }
 
-//export lua_tostring
-func lua_tostring(p *C.lua_State, idx C.int) *C.char { return lua_tolstring(p, idx, nil) }
+func lua_tostring(p *C.lua_State, idx C.int) *C.char        { return cdl_tolstring_slow(p, idx, nil) }
+func lua_tonumber(p *C.lua_State, idx C.int) C.lua_Number   { return cdl_tonumberx_slow(p, idx, nil) }
+func lua_tointeger(p *C.lua_State, idx C.int) C.lua_Integer { return cdl_tointegerx_slow(p, idx, nil) }
 
-//export lua_tonumber
-func lua_tonumber(p *C.lua_State, idx C.int) C.lua_Number { return lua_tonumberx(p, idx, nil) }
-
-//export lua_tointeger
-func lua_tointeger(p *C.lua_State, idx C.int) C.lua_Integer { return lua_tointegerx(p, idx, nil) }
-
-//export lua_rawlen
-func lua_rawlen(p *C.lua_State, idx C.int) C.size_t {
-	return C.size_t(stateOf(p).RawLen(idxInt(idx)))
+//export cdl_rawlen_slow
+func cdl_rawlen_slow(p *C.lua_State, idx C.int) C.size_t {
+	L := stateOf(p)
+	res := C.size_t(L.RawLen(idxInt(idx)))
+	cdlSyncOut(L, p)
+	return res
 }
+func lua_rawlen(p *C.lua_State, idx C.int) C.size_t { return cdl_rawlen_slow(p, idx) }
 
-//export lua_touserdata
-func lua_touserdata(p *C.lua_State, idx C.int) unsafe.Pointer {
+//export cdl_touserdata_slow
+func cdl_touserdata_slow(p *C.lua_State, idx C.int) unsafe.Pointer {
 	L := stateOf(p)
 	v := index2value(L, idxInt(idx))
+	var res unsafe.Pointer
 	switch {
 	case ttislightuserdata(v):
-		return pvalue(v)
+		res = pvalue(v)
 	case ttisfulluserdata(v):
 		u := uvalue(v)
 		if p2, ok := u.val.(unsafe.Pointer); ok {
-			return p2
+			res = p2
+		} else {
+			res = udataCBlock(L, u)
 		}
-		return udataCBlock(L, u)
-	default:
-		return nil
 	}
+	cdlSyncOut(L, p)
+	return res
 }
+func lua_touserdata(p *C.lua_State, idx C.int) unsafe.Pointer { return cdl_touserdata_slow(p, idx) }
 
 //export lua_topointer
 func lua_topointer(p *C.lua_State, idx C.int) unsafe.Pointer {
@@ -511,14 +614,29 @@ func ptrOf(v uintptr) unsafe.Pointer {
 // push
 // ---------------------------------------------------------------------
 
-//export lua_pushnil
-func lua_pushnil(p *C.lua_State) { stateOf(p).PushNil() }
+//export cdl_pushnil_slow
+func cdl_pushnil_slow(p *C.lua_State) {
+	L := stateOf(p)
+	L.PushNil()
+	cdlSyncOut(L, p)
+}
+func lua_pushnil(p *C.lua_State) { cdl_pushnil_slow(p) }
 
-//export lua_pushnumber
-func lua_pushnumber(p *C.lua_State, n C.lua_Number) { stateOf(p).PushNumber(float64(n)) }
+//export cdl_pushnumber_slow
+func cdl_pushnumber_slow(p *C.lua_State, n C.lua_Number) {
+	L := stateOf(p)
+	L.PushNumber(float64(n))
+	cdlSyncOut(L, p)
+}
+func lua_pushnumber(p *C.lua_State, n C.lua_Number) { cdl_pushnumber_slow(p, n) }
 
-//export lua_pushinteger
-func lua_pushinteger(p *C.lua_State, n C.lua_Integer) { stateOf(p).PushInteger(int64(n)) }
+//export cdl_pushinteger_slow
+func cdl_pushinteger_slow(p *C.lua_State, n C.lua_Integer) {
+	L := stateOf(p)
+	L.PushInteger(int64(n))
+	cdlSyncOut(L, p)
+}
+func lua_pushinteger(p *C.lua_State, n C.lua_Integer) { cdl_pushinteger_slow(p, n) }
 
 // cStrBytes returns a transient byte slice viewing a NUL-terminated C
 // string without allocating on the Go heap or making a cgo call.
@@ -570,174 +688,326 @@ func cdlPushCBytes(L *State, b []byte) *C.char {
 	L.checkStack(1)
 	setsvalue(&L.stack[L.top], ts)
 	L.top++
-	return (*C.char)(tsCStr(ts))
+	ret := (*C.char)(tsCStr(ts))
+	if cp := (*C.lua_State)(atomic.LoadPointer(&L.cstate)); cp != nil {
+		cdlCacheShortStr(L, cp, ts)
+		cdlSyncOut(L, cp)
+	}
+	return ret
 }
 
-//export lua_pushlstring
-func lua_pushlstring(p *C.lua_State, s *C.char, l C.size_t) *C.char {
+//export cdl_pushlstring_slow
+func cdl_pushlstring_slow(p *C.lua_State, s *C.char, l C.size_t) *C.char {
 	L := stateOf(p)
 	if s == nil || l == 0 {
 		return cdlPushCBytes(L, nil)
 	}
 	return cdlPushCBytes(L, unsafe.Slice((*byte)(unsafe.Pointer(s)), int(l)))
 }
-
-//export lua_pushstring
-func lua_pushstring(p *C.lua_State, s *C.char) *C.char {
-	if s == nil {
-		stateOf(p).PushNil()
-		return nil
-	}
-	return cdlPushCBytes(stateOf(p), cStrBytes(s))
+func lua_pushlstring(p *C.lua_State, s *C.char, l C.size_t) *C.char {
+	return cdl_pushlstring_slow(p, s, l)
 }
 
-//export lua_pushboolean
-func lua_pushboolean(p *C.lua_State, b C.int) { stateOf(p).PushBoolean(b != 0) }
+//export cdl_pushstring_slow
+func cdl_pushstring_slow(p *C.lua_State, s *C.char) *C.char {
+	L := stateOf(p)
+	if s == nil {
+		L.PushNil()
+		cdlSyncOut(L, p)
+		return nil
+	}
+	return cdlPushCBytes(L, cStrBytes(s))
+}
+func lua_pushstring(p *C.lua_State, s *C.char) *C.char { return cdl_pushstring_slow(p, s) }
+
+//export cdl_pushboolean_slow
+func cdl_pushboolean_slow(p *C.lua_State, b C.int) {
+	L := stateOf(p)
+	L.PushBoolean(b != 0)
+	cdlSyncOut(L, p)
+}
+func lua_pushboolean(p *C.lua_State, b C.int) { cdl_pushboolean_slow(p, b) }
 
 //export lua_pushcclosure
 func lua_pushcclosure(p *C.lua_State, f C.lua_CFunction, n C.int) {
+	L := stateOf(p)
 	fp := unsafe.Pointer(f)
-	cdlPushCClosurePtr(stateOf(p), cFunc(fp), fp, int(n))
+	cdlPushCClosurePtr(L, cFunc(fp), fp, int(n))
+	cdlSyncOut(L, p)
 }
 
-//export lua_pushlightuserdata
-func lua_pushlightuserdata(p *C.lua_State, ud unsafe.Pointer) { stateOf(p).PushLightUserData(ud) }
+//export cdl_pushlightuserdata_slow
+func cdl_pushlightuserdata_slow(p *C.lua_State, ud unsafe.Pointer) {
+	L := stateOf(p)
+	L.PushLightUserData(ud)
+	cdlSyncOut(L, p)
+}
+func lua_pushlightuserdata(p *C.lua_State, ud unsafe.Pointer) { cdl_pushlightuserdata_slow(p, ud) }
 
-//export lua_pushvalue
-func lua_pushvalue(p *C.lua_State, idx C.int) { stateOf(p).PushValue(idxInt(idx)) }
+//export cdl_pushvalue_slow
+func cdl_pushvalue_slow(p *C.lua_State, idx C.int) {
+	L := stateOf(p)
+	L.PushValue(idxInt(idx))
+	cdlSyncOut(L, p)
+}
+func lua_pushvalue(p *C.lua_State, idx C.int) { cdl_pushvalue_slow(p, idx) }
 
 //export lua_pushglobaltable
-func lua_pushglobaltable(p *C.lua_State) { stateOf(p).PushGlobalTable() }
+func lua_pushglobaltable(p *C.lua_State) {
+	L := stateOf(p)
+	L.PushGlobalTable()
+	cdlSyncOut(L, p)
+}
 
 // ---------------------------------------------------------------------
 // get and set
 // ---------------------------------------------------------------------
 
-//export lua_getglobal
-func lua_getglobal(p *C.lua_State, name *C.char) C.int {
+//export cdl_getglobal_slow
+func cdl_getglobal_slow(p *C.lua_State, name *C.char) C.int {
 	L := stateOf(p)
-	gt := luaH_getint(hvalue(&L.g.registry), LUA_RIDX_GLOBALS)
-	return C.int(auxgetts(L, gt, cStrTString(L, name)))
+	ts := cStrTString(L, name)
+	cdlCacheShortStr(L, p, ts)
+	gt := slotVal(luaH_getint(hvalue(&L.g.registry), LUA_RIDX_GLOBALS))
+	tp := auxgetts(L, &gt, ts)
+	if ttistable(&gt) && hvalue(&gt).metatable == nil && L.top > L.ci.funcIdx+1 {
+		cdlCacheGlobal(L, p, ts, &L.stack[L.top-1])
+	}
+	cdlSyncOut(L, p)
+	return C.int(tp)
 }
+func lua_getglobal(p *C.lua_State, name *C.char) C.int { return cdl_getglobal_slow(p, name) }
 
 //export lua_gettable
-func lua_gettable(p *C.lua_State, idx C.int) C.int { return C.int(stateOf(p).GetTable(idxInt(idx))) }
-
-//export lua_getfield
-func lua_getfield(p *C.lua_State, idx C.int, k *C.char) C.int {
+func lua_gettable(p *C.lua_State, idx C.int) C.int {
 	L := stateOf(p)
-	return C.int(auxgetts(L, index2value(L, idxInt(idx)), cStrTString(L, k)))
+	tp := C.int(L.GetTable(idxInt(idx)))
+	cdlSyncOut(L, p)
+	return tp
 }
+
+//export cdl_getfield_slow
+func cdl_getfield_slow(p *C.lua_State, idx C.int, k *C.char) C.int {
+	L := stateOf(p)
+	ts := cStrTString(L, k)
+	cdlCacheShortStr(L, p, ts)
+	tv := index2value(L, idxInt(idx))
+	noMT := ttistable(tv) && hvalue(tv).metatable == nil
+	tp := C.int(auxgetts(L, tv, ts))
+	if noMT {
+		cdlSnapshotTable(L, p, hvalue(tv))
+		cdlSyncOutKeepSnaps(L, p)
+	} else {
+		cdlSyncOut(L, p)
+	}
+	return tp
+}
+func lua_getfield(p *C.lua_State, idx C.int, k *C.char) C.int { return cdl_getfield_slow(p, idx, k) }
 
 //export lua_geti
 func lua_geti(p *C.lua_State, idx C.int, n C.lua_Integer) C.int {
-	return C.int(stateOf(p).GetI(idxInt(idx), int64(n)))
+	L := stateOf(p)
+	tp := C.int(L.GetI(idxInt(idx), int64(n)))
+	cdlSyncOut(L, p)
+	return tp
 }
 
 //export lua_rawget
-func lua_rawget(p *C.lua_State, idx C.int) C.int { return C.int(stateOf(p).RawGet(idxInt(idx))) }
-
-//export lua_rawgeti
-func lua_rawgeti(p *C.lua_State, idx C.int, n C.lua_Integer) C.int {
-	return C.int(stateOf(p).RawGetI(idxInt(idx), int64(n)))
-}
-
-//export lua_getmetatable
-func lua_getmetatable(p *C.lua_State, idx C.int) C.int {
-	return cBool(stateOf(p).GetMetaTable(idxInt(idx)))
-}
-
-//export lua_createtable
-func lua_createtable(p *C.lua_State, narr, nrec C.int) { stateOf(p).CreateTable(int(narr), int(nrec)) }
-
-//export lua_newtable
-func lua_newtable(p *C.lua_State) { stateOf(p).CreateTable(0, 0) }
-
-//export lua_setglobal
-func lua_setglobal(p *C.lua_State, name *C.char) {
+func lua_rawget(p *C.lua_State, idx C.int) C.int {
 	L := stateOf(p)
-	gt := luaH_getint(hvalue(&L.g.registry), LUA_RIDX_GLOBALS)
-	auxsetts(L, gt, cStrTString(L, name))
+	tp := C.int(L.RawGet(idxInt(idx)))
+	cdlSyncOut(L, p)
+	return tp
 }
+
+//export cdl_rawgeti_slow
+func cdl_rawgeti_slow(p *C.lua_State, idx C.int, n C.lua_Integer) C.int {
+	L := stateOf(p)
+	tv := index2value(L, idxInt(idx))
+	tp := C.int(L.RawGetI(idxInt(idx), int64(n)))
+	if ttistable(tv) {
+		cdlSnapshotTable(L, p, hvalue(tv))
+	}
+	cdlSyncOutKeepSnaps(L, p)
+	return tp
+}
+func lua_rawgeti(p *C.lua_State, idx C.int, n C.lua_Integer) C.int {
+	return cdl_rawgeti_slow(p, idx, n)
+}
+
+//export cdl_getmetatable_slow
+func cdl_getmetatable_slow(p *C.lua_State, idx C.int) C.int {
+	L := stateOf(p)
+	ok := cBool(L.GetMetaTable(idxInt(idx)))
+	cdlSyncOut(L, p)
+	return ok
+}
+func lua_getmetatable(p *C.lua_State, idx C.int) C.int { return cdl_getmetatable_slow(p, idx) }
+
+//export cdl_createtable_slow
+func cdl_createtable_slow(p *C.lua_State, narr, nrec C.int) {
+	L := stateOf(p)
+	L.CreateTable(int(narr), int(nrec))
+	cdlSyncOut(L, p)
+}
+func lua_createtable(p *C.lua_State, narr, nrec C.int) { cdl_createtable_slow(p, narr, nrec) }
+func lua_newtable(p *C.lua_State)                      { cdl_createtable_slow(p, 0, 0) }
+
+//export cdl_setglobal_slow
+func cdl_setglobal_slow(p *C.lua_State, name *C.char) {
+	L := stateOf(p)
+	ts := cStrTString(L, name)
+	cdlCacheShortStr(L, p, ts)
+	gt := slotVal(luaH_getint(hvalue(&L.g.registry), LUA_RIDX_GLOBALS))
+	auxsetts(L, &gt, ts)
+	cdlSyncOut(L, p)
+}
+func lua_setglobal(p *C.lua_State, name *C.char) { cdl_setglobal_slow(p, name) }
 
 //export lua_settable
-func lua_settable(p *C.lua_State, idx C.int) { stateOf(p).SetTable(idxInt(idx)) }
-
-//export lua_setfield
-func lua_setfield(p *C.lua_State, idx C.int, k *C.char) {
+func lua_settable(p *C.lua_State, idx C.int) {
 	L := stateOf(p)
-	auxsetts(L, index2value(L, idxInt(idx)), cStrTString(L, k))
+	L.SetTable(idxInt(idx))
+	cdlSyncOut(L, p)
 }
 
-//export lua_seti
-func lua_seti(p *C.lua_State, idx C.int, n C.lua_Integer) { stateOf(p).SetI(idxInt(idx), int64(n)) }
-
-//export lua_rawset
-func lua_rawset(p *C.lua_State, idx C.int) { stateOf(p).RawSet(idxInt(idx)) }
-
-//export lua_rawseti
-func lua_rawseti(p *C.lua_State, idx C.int, n C.lua_Integer) {
-	stateOf(p).RawSetI(idxInt(idx), int64(n))
+//export cdl_setfield_slow
+func cdl_setfield_slow(p *C.lua_State, idx C.int, k *C.char) {
+	L := stateOf(p)
+	ts := cStrTString(L, k)
+	cdlCacheShortStr(L, p, ts)
+	auxsetts(L, index2value(L, idxInt(idx)), ts)
+	cdlSyncOut(L, p)
 }
+func lua_setfield(p *C.lua_State, idx C.int, k *C.char) { cdl_setfield_slow(p, idx, k) }
+
+//export cdl_seti_slow
+func cdl_seti_slow(p *C.lua_State, idx C.int, n C.lua_Integer) {
+	L := stateOf(p)
+	L.SetI(idxInt(idx), int64(n))
+	cdlSyncOut(L, p)
+}
+func lua_seti(p *C.lua_State, idx C.int, n C.lua_Integer) { cdl_seti_slow(p, idx, n) }
+
+//export cdl_rawset_slow
+func cdl_rawset_slow(p *C.lua_State, idx C.int) {
+	L := stateOf(p)
+	L.RawSet(idxInt(idx))
+	cdlSyncOut(L, p)
+}
+func lua_rawset(p *C.lua_State, idx C.int) { cdl_rawset_slow(p, idx) }
+
+//export cdl_rawseti_slow
+func cdl_rawseti_slow(p *C.lua_State, idx C.int, n C.lua_Integer) {
+	L := stateOf(p)
+	L.RawSetI(idxInt(idx), int64(n))
+	cdlSyncOut(L, p)
+}
+func lua_rawseti(p *C.lua_State, idx C.int, n C.lua_Integer) { cdl_rawseti_slow(p, idx, n) }
 
 //export lua_setmetatable
 func lua_setmetatable(p *C.lua_State, idx C.int) C.int {
-	/* Nothing may be pushed between reading the arguments and setting the
-	   table: the new metatable is the value already on top of the stack,
-	   so asking whether there is an old one -- which pushes -- would make
-	   the call set that answer instead, and leave a value behind.  An
-	   extension then finds its object carrying the metatable it had
-	   before, which is not the one it registered, and 'luaL_testudata'
-	   no longer recognises it.  That is how luasocket's server socket
-	   stopped being a tcp{server}.  PUC-Lua answers 1 whenever it sets
-	   one at all. */
-	stateOf(p).SetMetaTable(idxInt(idx))
+	L := stateOf(p)
+	L.SetMetaTable(idxInt(idx))
+	cdlSyncOut(L, p)
 	return 1
 }
 
-//export lua_next
-func lua_next(p *C.lua_State, idx C.int) C.int { return cBool(stateOf(p).Next(idxInt(idx))) }
+//export cdl_next_slow
+func cdl_next_slow(p *C.lua_State, idx C.int) C.int {
+	L := stateOf(p)
+	absIdx := L.AbsIndex(idxInt(idx))
+	tv := index2value(L, absIdx)
+	wasNilKey := L.top > L.ci.funcIdx+absIdx && L.top == L.ci.funcIdx+absIdx+1 && ttisnil(&L.stack[L.top-1])
+	ok := L.Next(absIdx)
+	if ok && wasNilKey && ttistable(tv) && p != nil && p.active != 0 {
+		t := hvalue(tv)
+		if s := cdlSnapshotTable(L, p, t); s >= 0 && p.snaps[s].count >= 1 {
+			for p.iter_depth > 0 && int(p.iter_stack[p.iter_depth-1].tbl_abs) >= absIdx {
+				p.iter_depth--
+			}
+			if p.iter_depth < C.CDL_ITER_MAX {
+				fr := &p.iter_stack[p.iter_depth]
+				p.iter_depth++
+				fr.tbl_id = C.longlong(uintptr(unsafe.Pointer(t)))
+				fr.tbl_abs = C.int(absIdx)
+				fr.snap_idx = C.int(s)
+				fr.next_pos = 1
+			}
+		}
+	}
+	cdlSyncOutKeepSnaps(L, p)
+	return cBool(ok)
+}
+func lua_next(p *C.lua_State, idx C.int) C.int { return cdl_next_slow(p, idx) }
 
 //export lua_len
-func lua_len(p *C.lua_State, idx C.int) { stateOf(p).Len(idxInt(idx)) }
+func lua_len(p *C.lua_State, idx C.int) {
+	L := stateOf(p)
+	L.Len(idxInt(idx))
+	cdlSyncOut(L, p)
+}
 
 //export lua_concat
-func lua_concat(p *C.lua_State, n C.int) { stateOf(p).Concat(int(n)) }
+func lua_concat(p *C.lua_State, n C.int) {
+	L := stateOf(p)
+	L.Concat(int(n))
+	cdlSyncOut(L, p)
+}
 
 //export lua_compare
 func lua_compare(p *C.lua_State, a, b, op C.int) C.int {
 	L := stateOf(p)
 	i, j := idxInt(a), idxInt(b)
+	var res C.int
 	switch op {
 	case 0: /* LUA_OPEQ */
-		return cBool(L.Equal(i, j))
+		res = cBool(L.Equal(i, j))
 	case 1: /* LUA_OPLT */
-		return cBool(L.LessThan(i, j))
+		res = cBool(L.LessThan(i, j))
 	case 2: /* LUA_OPLE */
-		return cBool(L.Equal(i, j) || L.LessThan(i, j))
+		res = cBool(L.Equal(i, j) || L.LessThan(i, j))
 	}
-	return 0
+	cdlSyncOut(L, p)
+	return res
 }
 
 //export lua_arith
-func lua_arith(p *C.lua_State, op C.int) { stateOf(p).Arith(int(op)) }
+func lua_arith(p *C.lua_State, op C.int) {
+	L := stateOf(p)
+	L.Arith(int(op))
+	cdlSyncOut(L, p)
+}
 
 //export lua_newuserdata
 func lua_newuserdata(p *C.lua_State, sz C.size_t) unsafe.Pointer {
-	/* Lua 5.3.4: one user value (like C lua_newuserdata). */
-	return cgoNewUserBlock(stateOf(p), int(sz))
+	L := stateOf(p)
+	blk := cgoNewUserBlock(L, int(sz))
+	cdlSyncOut(L, p)
+	return blk
 }
 
 // ---------------------------------------------------------------------
 // load, call, error
 // ---------------------------------------------------------------------
 
-//export lua_call
-func lua_call(p *C.lua_State, nargs, nresults C.int) { stateOf(p).Call(int(nargs), int(nresults)) }
+//export cdl_call_slow
+func cdl_call_slow(p *C.lua_State, nargs, nresults C.int) {
+	L := stateOf(p)
+	L.Call(int(nargs), int(nresults))
+	cdlSyncOut(L, p)
+}
+func lua_call(p *C.lua_State, nargs, nresults C.int) { cdl_call_slow(p, nargs, nresults) }
 
-//export lua_pcall
+//export cdl_pcall_slow
+func cdl_pcall_slow(p *C.lua_State, nargs, nresults, msgh C.int) C.int {
+	L := stateOf(p)
+	st := C.int(L.PCall(int(nargs), int(nresults), int(msgh)))
+	cdlSyncOut(L, p)
+	return st
+}
 func lua_pcall(p *C.lua_State, nargs, nresults, msgh C.int) C.int {
-	return C.int(stateOf(p).PCall(int(nargs), int(nresults), int(msgh)))
+	return cdl_pcall_slow(p, nargs, nresults, msgh)
 }
 
 // C's never returns: it calls the message handler, then longjmps to the
@@ -808,50 +1078,62 @@ func luaL_checkversion_(p *C.lua_State, ver C.lua_Number, sz C.size_t) {
 	stateOf(p).CheckVersion_(float64(ver), uintptr(sz))
 }
 
-//export luaL_checkinteger
-func luaL_checkinteger(p *C.lua_State, arg C.int) C.lua_Integer {
-	return C.lua_Integer(stateOf(p).CheckInteger(int(arg)))
+//export cdl_checkinteger_slow
+func cdl_checkinteger_slow(p *C.lua_State, arg C.int) C.lua_Integer {
+	L := stateOf(p)
+	res := C.lua_Integer(L.CheckInteger(int(arg)))
+	cdlSyncOut(L, p)
+	return res
 }
+func luaL_checkinteger(p *C.lua_State, arg C.int) C.lua_Integer { return cdl_checkinteger_slow(p, arg) }
 
-//export luaL_optinteger
+//export cdl_optinteger_slow
+func cdl_optinteger_slow(p *C.lua_State, arg C.int, def C.lua_Integer) C.lua_Integer {
+	L := stateOf(p)
+	res := C.lua_Integer(L.OptInteger(int(arg), int64(def)))
+	cdlSyncOut(L, p)
+	return res
+}
 func luaL_optinteger(p *C.lua_State, arg C.int, def C.lua_Integer) C.lua_Integer {
-	return C.lua_Integer(stateOf(p).OptInteger(int(arg), int64(def)))
+	return cdl_optinteger_slow(p, arg, def)
 }
 
-//export luaL_checknumber
-func luaL_checknumber(p *C.lua_State, arg C.int) C.lua_Number {
-	return C.lua_Number(stateOf(p).CheckNumber(int(arg)))
+//export cdl_checknumber_slow
+func cdl_checknumber_slow(p *C.lua_State, arg C.int) C.lua_Number {
+	L := stateOf(p)
+	res := C.lua_Number(L.CheckNumber(int(arg)))
+	cdlSyncOut(L, p)
+	return res
 }
+func luaL_checknumber(p *C.lua_State, arg C.int) C.lua_Number { return cdl_checknumber_slow(p, arg) }
 
-//export luaL_optnumber
+//export cdl_optnumber_slow
+func cdl_optnumber_slow(p *C.lua_State, arg C.int, def C.lua_Number) C.lua_Number {
+	L := stateOf(p)
+	res := C.lua_Number(L.OptNumber(int(arg), float64(def)))
+	cdlSyncOut(L, p)
+	return res
+}
 func luaL_optnumber(p *C.lua_State, arg C.int, def C.lua_Number) C.lua_Number {
-	return C.lua_Number(stateOf(p).OptNumber(int(arg), float64(def)))
+	return cdl_optnumber_slow(p, arg, def)
 }
 
-//export luaL_checklstring
-func luaL_checklstring(p *C.lua_State, arg C.int, l *C.size_t) *C.char {
-	/* luaL_checklstring is lua_tolstring plus a type error. The pointer
-	   is the string's own copy, so it stays valid for as long as the
-	   value does. */
-	s := lua_tolstring(p, arg, l)
+//export cdl_checklstring_slow
+func cdl_checklstring_slow(p *C.lua_State, arg C.int, l *C.size_t) *C.char {
+	s := cdl_tolstring_slow(p, arg, l)
 	if s == nil {
 		stateOf(p).tagError(int(arg), LUA_TSTRING)
 	}
 	return s
 }
+func luaL_checklstring(p *C.lua_State, arg C.int, l *C.size_t) *C.char {
+	return cdl_checklstring_slow(p, arg, l)
+}
 
-//export luaL_optlstring
-func luaL_optlstring(p *C.lua_State, arg C.int, def *C.char, l *C.size_t) *C.char {
+//export cdl_optlstring_slow
+func cdl_optlstring_slow(p *C.lua_State, arg C.int, def *C.char, l *C.size_t) *C.char {
 	L := stateOf(p)
 	if L.IsNoneOrNil(int(arg)) {
-		/* The default is handed straight back, and NULL is a default an
-		   extension asks for on purpose: mime's filters take
-		   luaL_optlstring(L, 2, NULL, &size) and test the pointer for
-		   NULL to learn that the input is over, because '' is a chunk
-		   of no bytes and nil is the end of the stream.  Deciding that
-		   by comparing the result with "" instead confuses the two,
-		   and it also mistakes an argument that *is* the empty string
-		   for one that was left out. */
 		if l != nil {
 			n := C.size_t(0)
 			if def != nil {
@@ -859,9 +1141,13 @@ func luaL_optlstring(p *C.lua_State, arg C.int, def *C.char, l *C.size_t) *C.cha
 			}
 			*l = n
 		}
+		cdlSyncOut(L, p)
 		return def
 	}
-	return luaL_checklstring(p, arg, l)
+	return cdl_checklstring_slow(p, arg, l)
+}
+func luaL_optlstring(p *C.lua_State, arg C.int, def *C.char, l *C.size_t) *C.char {
+	return cdl_optlstring_slow(p, arg, def, l)
 }
 
 //export luaL_checktype
@@ -1137,6 +1423,7 @@ func bufOf(b *C.luaL_Buffer) *Buffer {
 func bufEnter(b *C.luaL_Buffer) *Buffer {
 	buf := bufOf(b)
 	if buf != nil {
+		cdlInvalidateState(buf.L)
 		buf.n = int(b.n)
 	}
 	return buf

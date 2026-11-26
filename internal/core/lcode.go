@@ -76,9 +76,9 @@ func luaK_nil(fs *FuncState, from, n int) {
 	l := from + n - 1
 	if fs.pc > fs.lasttarget {
 		previous := &fs.f.code[fs.pc-1]
-		if previous.Op == OP_LOADNIL {
-			pfrom := previous.A
-			pl := pfrom + previous.B
+		if previous.Op() == OP_LOADNIL {
+			pfrom := previous.A()
+			pl := pfrom + previous.B()
 			if (pfrom <= from && from <= pl+1) || (from <= pfrom && pfrom <= l+1) {
 				if pfrom < from {
 					from = pfrom
@@ -86,8 +86,8 @@ func luaK_nil(fs *FuncState, from, n int) {
 				if pl > l {
 					l = pl
 				}
-				previous.A = from
-				previous.B = l - from
+				previous.setA(from)
+				previous.setB(l - from)
 				return
 			}
 		}
@@ -96,7 +96,7 @@ func luaK_nil(fs *FuncState, from, n int) {
 }
 
 func getjump(fs *FuncState, pc int) int {
-	offset := sBx(fs.f.code[pc].B)
+	offset := fs.f.code[pc].sBx()
 	if offset == NO_JUMP { /* point to itself represents end of list */
 		return NO_JUMP
 	}
@@ -109,7 +109,7 @@ func fixjump(fs *FuncState, pc, dest int) {
 	if absInt(offset) > MAXARG_sBx {
 		luaX_syntaxerror(fs.ls, "control structure too long")
 	}
-	jmp.B = offset + OFFSET_sBx
+	jmp.setsBx(offset)
 }
 
 func absInt(x int) int {
@@ -161,7 +161,7 @@ func luaK_getlabel(fs *FuncState) int {
 
 func getjumpcontrol(fs *FuncState, pc int) *Instruction {
 	pi := &fs.f.code[pc]
-	if pc >= 1 && testTMode(fs.f.code[pc-1].Op) {
+	if pc >= 1 && testTMode(fs.f.code[pc-1].Op()) {
 		return &fs.f.code[pc-1]
 	}
 	return pi
@@ -169,13 +169,13 @@ func getjumpcontrol(fs *FuncState, pc int) *Instruction {
 
 func patchtestreg(fs *FuncState, node, reg int) bool {
 	i := getjumpcontrol(fs, node)
-	if i.Op != OP_TESTSET {
+	if i.Op() != OP_TESTSET {
 		return false
 	}
-	if reg != NO_REG && reg != i.B {
-		i.A = reg
+	if reg != NO_REG && reg != i.B() {
+		i.setA(reg)
 	} else {
-		*i = newABC(OP_TEST, i.B, 0, i.C)
+		*i = newABC(OP_TEST, i.B(), 0, i.C())
 	}
 	return true
 }
@@ -223,7 +223,7 @@ func luaK_patchclose(fs *FuncState, list, level int) {
 		next := getjump(fs, list)
 		inst := &fs.f.code[list]
 		// assert JMP with A==0 or A>=level
-		inst.A = level
+		inst.setA(level)
 		list = next
 	}
 }
@@ -237,7 +237,7 @@ func luaK_code(fs *FuncState, i Instruction) int {
 	growlimit(fs.ls.L, fs.pc+1, maxInt, "opcodes")
 	f := fs.f
 	if len(f.code) <= fs.pc {
-		f.code = append(f.code, Instruction{})
+		f.code = append(f.code, 0)
 	}
 	f.code[fs.pc] = i
 	if len(f.lineinfo) <= fs.pc {
@@ -388,10 +388,10 @@ func nilK(fs *FuncState) int {
 
 func luaK_setreturns(fs *FuncState, e *expdesc, nresults int) {
 	if e.k == VCALL {
-		getinstruction(fs, e).C = nresults + 1
+		getinstruction(fs, e).setC(nresults + 1)
 	} else if e.k == VVARARG {
-		getinstruction(fs, e).B = nresults + 1
-		getinstruction(fs, e).A = fs.freereg
+		getinstruction(fs, e).setB(nresults + 1)
+		getinstruction(fs, e).setA(fs.freereg)
 		luaK_reserveregs(fs, 1)
 	}
 }
@@ -403,9 +403,9 @@ func luaK_setmultret(fs *FuncState, e *expdesc) {
 func luaK_setoneret(fs *FuncState, e *expdesc) {
 	if e.k == VCALL {
 		e.k = VNONRELOC
-		e.info = getinstruction(fs, e).A
+		e.info = getinstruction(fs, e).A()
 	} else if e.k == VVARARG {
-		getinstruction(fs, e).B = 2
+		getinstruction(fs, e).setB(2)
 		e.k = VRELOCABLE
 	}
 }
@@ -447,7 +447,7 @@ func discharge2reg(fs *FuncState, e *expdesc, reg int) {
 	case VKINT:
 		luaK_codek(fs, reg, luaK_intK(fs, e.ival))
 	case VRELOCABLE:
-		getinstruction(fs, e).A = reg
+		getinstruction(fs, e).setA(reg)
 	case VNONRELOC:
 		if reg != e.info {
 			luaK_codeABC(fs, OP_MOVE, reg, e.info, 0)
@@ -481,7 +481,7 @@ func code_loadbool(fs *FuncState, A, b, jump int) int {
 func need_value(fs *FuncState, list int) bool {
 	for ; list != NO_JUMP; list = getjump(fs, list) {
 		i := getjumpcontrol(fs, list)
-		if i.Op != OP_TESTSET {
+		if i.Op() != OP_TESTSET {
 			return true
 		}
 	}
@@ -623,15 +623,15 @@ func luaK_self(fs *FuncState, e, key *expdesc) {
 /* negatecondition: flip A of a comparison jump (lcode.c). */
 func negatecondition(fs *FuncState, e *expdesc) {
 	pc := getjumpcontrol(fs, e.info)
-	pc.A = bool2int(!(pc.A != 0))
+	pc.setA(bool2int(!(pc.A() != 0)))
 }
 
 func jumponcond(fs *FuncState, e *expdesc, cond int) int {
 	if e.k == VRELOCABLE {
 		ie := getinstruction(fs, e)
-		if ie.Op == OP_NOT {
+		if ie.Op() == OP_NOT {
 			fs.pc--
-			return condjump(fs, OP_TEST, ie.B, 0, bool2int(cond == 0))
+			return condjump(fs, OP_TEST, ie.B(), 0, bool2int(cond == 0))
 		}
 	}
 	discharge2anyreg(fs, e)
@@ -832,9 +832,9 @@ func luaK_posfix(fs *FuncState, op BinOpr, e1, e2 *expdesc, line int) {
 		*e1 = *e2
 	case OPR_CONCAT:
 		luaK_exp2val(fs, e2)
-		if e2.k == VRELOCABLE && getinstruction(fs, e2).Op == OP_CONCAT {
+		if e2.k == VRELOCABLE && getinstruction(fs, e2).Op() == OP_CONCAT {
 			freeexp(fs, e1)
-			getinstruction(fs, e2).B = e1.info
+			getinstruction(fs, e2).setB(e1.info)
 			e1.k = VRELOCABLE
 			e1.info = e2.info
 		} else {

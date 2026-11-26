@@ -41,6 +41,7 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -225,20 +226,203 @@ static inline void *cdl_dlopen_global(const char *path) { return NULL; }
 
 #endif
 
+/* ---- C-side virtual stack mirror & batched write-ops tape ---- */
+#define CDL_VSTACK_MAX    128
+#define CDL_TAPE_MAX      256
+#define CDL_STRCACHE_SIZE 64
+#define CDL_GLBCACHE_SIZE 8
+#define CDL_UPVAL_MAX     4
+#define CDL_MAXSHORTLEN   40
+
+#define CDL_REGISTRYINDEX (-1001000)
+
+/* CDL slot flags */
+#define CDL_SLOT_HAS_PTR 1
+#define CDL_SLOT_NO_MT   2
+
+/* Lua 5.3 basic & variant tags matching lobject.go */
+#define CDL_TNONE          (-1)
+#define CDL_TNIL           0
+#define CDL_TBOOLEAN       1
+#define CDL_TLIGHTUSERDATA 2
+#define CDL_TNUMBER        3
+#define CDL_TSTRING        4
+#define CDL_TTABLE         5
+#define CDL_TFUNCTION      6
+#define CDL_TUSERDATA      7
+#define CDL_TTHREAD        8
+
+#define CDL_VNUMFLT        3
+#define CDL_VNUMINT        19
+#define CDL_VSHRSTR_CTB    0x44
+#define CDL_VLNGSTR_CTB    0x54
+#define CDL_VTABLE_CTB     0x45
+#define CDL_VUSERDATA_CTB  0x47
+
+/* Batched tape opcodes */
+#define CDL_OP_SETTOP           1
+#define CDL_OP_PUSHNIL          2
+#define CDL_OP_PUSHBOOL         3
+#define CDL_OP_PUSHINT          4
+#define CDL_OP_PUSHNUM          5
+#define CDL_OP_PUSHLIGHTUD      6
+#define CDL_OP_PUSHCACHEDSTR    7
+#define CDL_OP_PUSHLNGSTR       8
+#define CDL_OP_PUSHVALUE        9
+#define CDL_OP_CREATETABLE      10
+#define CDL_OP_RAWSET           11
+#define CDL_OP_RAWSETI          12
+#define CDL_OP_SETFIELD_CACHED  13
+#define CDL_OP_SETFIELD_ARENA   14
+#define CDL_OP_SETI             15
+#define CDL_OP_SETGLOBAL_CACHED 16
+#define CDL_OP_SETGLOBAL_ARENA  17
+#define CDL_OP_GETGLOBAL_HIT    18
+#define CDL_OP_COPY             19
+#define CDL_OP_ROTATE           20
+#define CDL_OP_CHECKSTACK       21
+#define CDL_OP_PUSHSNAPKEY      22
+#define CDL_OP_PUSHSNAPVAL      23
+
+#define CDL_SNAP_SLOTS   4
+#define CDL_SNAP_ENTRIES 16
+#define CDL_ITER_MAX     4
+
+typedef struct cdl_Slot {
+  long long     i;
+  void         *ptr;
+  size_t        slen;
+  unsigned char tt;
+  unsigned char flags;
+} cdl_Slot;
+
+typedef struct cdl_Op {
+  unsigned char op;
+  int           a;
+  long long     i;
+  size_t        len;
+  void         *p;
+} cdl_Op;
+
+typedef struct cdl_StrCache {
+  char        *cstr;
+  size_t       len;
+  unsigned int hash;
+  int          valid;
+} cdl_StrCache;
+
+typedef struct cdl_GlbCache {
+  char     *name;
+  size_t    len;
+  cdl_Slot  slot;
+  int       valid;
+} cdl_GlbCache;
+
+typedef struct cdl_TblSnap {
+  long long     tbl_id;
+  int           count;
+  int           dense_prefix;
+  unsigned char no_mt;
+  cdl_Slot      keys[CDL_SNAP_ENTRIES];
+  cdl_Slot      vals[CDL_SNAP_ENTRIES];
+} cdl_TblSnap;
+
+typedef struct cdl_IterFrame {
+  long long tbl_id;
+  int       tbl_abs;
+  int       snap_idx;
+  int       next_pos;
+} cdl_IterFrame;
+
+struct lua_State {
+  uintptr_t     id; /* MUST remain at offset 0 */
+  int           active;
+  int           synced;
+  int           top;
+  int           nupvals;
+  int           globals_nomt;
+  int           op_len;
+  int           str_used;
+  int           str_cap;
+  char         *str_arena;
+  int           snap_count;
+  int           iter_depth;
+  cdl_Slot      slots[CDL_VSTACK_MAX];
+  cdl_Slot      upvals[CDL_UPVAL_MAX];
+  cdl_Op        tape[CDL_TAPE_MAX];
+  cdl_StrCache  str_cache[CDL_STRCACHE_SIZE];
+  cdl_GlbCache  glb_cache[CDL_GLBCACHE_SIZE];
+  cdl_TblSnap   snaps[CDL_SNAP_SLOTS];
+  cdl_IterFrame iter_stack[CDL_ITER_MAX];
+};
+
+static inline unsigned int cdl_str_hash(const char *s, size_t len) {
+  unsigned int h = (unsigned int)len ^ 0x811c9dc5u;
+  size_t i;
+  for (i = 0; i < len; i++) {
+    h ^= (unsigned char)s[i];
+    h *= 0x01000193u;
+  }
+  return h;
+}
+
 /* ---- the callbacks cdlbridge.c uses to reach the Go side ----
    These are //export-ed from Go, so cgo declares them too; the
    declarations must match cgo's exactly, which is why no const. */
 extern char *cdl_pushlstring_cb(lua_State *L, char *s, size_t n);
-/* prepare pushes the error object; throw raises it. Split so luaL_error
-   can free a heap-formatted message before the Go panic unwinds. */
 extern void cdl_error_prepare_cb(lua_State *L, char *s);
 extern void cdl_error_prepare_len_cb(lua_State *L, char *s, size_t n);
 extern void cdl_error_badopt_cb(lua_State *L, int opt);
 extern int cdl_error_throw_cb(lua_State *L);
 extern int cdl_gc_cb(lua_State *L, int what, int a1, int a2, int a3);
-/* the "invalid option" error of lua_pushfstring */
 extern int cdl_runerror_cb(lua_State *L, char *s);
 extern int cdl_badopt_cb(lua_State *L, int opt);
+
+/* Slow-path / sync callbacks into Go (//export-ed in cdlopen.go) */
+extern void cdl_sync_cb(lua_State *L);
+extern void cdl_flush_sync_cb(lua_State *L);
+extern int  cdl_gettop_slow(lua_State *L);
+extern void cdl_settop_slow(lua_State *L, int idx);
+extern int  cdl_absindex_slow(lua_State *L, int idx);
+extern int  cdl_checkstack_slow(lua_State *L, int n);
+extern void cdl_rotate_slow(lua_State *L, int idx, int n);
+extern void cdl_copy_slow(lua_State *L, int from, int to);
+extern void cdl_pushnil_slow(lua_State *L);
+extern void cdl_pushnumber_slow(lua_State *L, lua_Number n);
+extern void cdl_pushinteger_slow(lua_State *L, lua_Integer n);
+extern char *cdl_pushlstring_slow(lua_State *L, char *s, size_t l);
+extern char *cdl_pushstring_slow(lua_State *L, char *s);
+extern void cdl_pushboolean_slow(lua_State *L, int b);
+extern void cdl_pushlightuserdata_slow(lua_State *L, void *ud);
+extern void cdl_pushvalue_slow(lua_State *L, int idx);
+extern int  cdl_type_slow(lua_State *L, int idx);
+extern int  cdl_isnumber_slow(lua_State *L, int idx);
+extern int  cdl_iscfunction_slow(lua_State *L, int idx);
+extern lua_Number  cdl_tonumberx_slow(lua_State *L, int idx, int *isnum);
+extern lua_Integer cdl_tointegerx_slow(lua_State *L, int idx, int *isnum);
+extern int         cdl_toboolean_slow(lua_State *L, int idx);
+extern char       *cdl_tolstring_slow(lua_State *L, int idx, size_t *len);
+extern size_t      cdl_rawlen_slow(lua_State *L, int idx);
+extern void       *cdl_touserdata_slow(lua_State *L, int idx);
+extern int  cdl_getglobal_slow(lua_State *L, char *name);
+extern int  cdl_getfield_slow(lua_State *L, int idx, char *k);
+extern int  cdl_rawgeti_slow(lua_State *L, int idx, lua_Integer n);
+extern int  cdl_next_slow(lua_State *L, int idx);
+extern int  cdl_getmetatable_slow(lua_State *L, int idx);
+extern void cdl_createtable_slow(lua_State *L, int narr, int nrec);
+extern void cdl_setglobal_slow(lua_State *L, char *name);
+extern void cdl_setfield_slow(lua_State *L, int idx, char *k);
+extern void cdl_seti_slow(lua_State *L, int idx, lua_Integer n);
+extern void cdl_rawset_slow(lua_State *L, int idx);
+extern void cdl_rawseti_slow(lua_State *L, int idx, lua_Integer n);
+extern void cdl_call_slow(lua_State *L, int nargs, int nresults);
+extern int  cdl_pcall_slow(lua_State *L, int nargs, int nresults, int msgh);
+extern lua_Integer cdl_checkinteger_slow(lua_State *L, int arg);
+extern lua_Integer cdl_optinteger_slow(lua_State *L, int arg, lua_Integer def);
+extern lua_Number  cdl_checknumber_slow(lua_State *L, int arg);
+extern lua_Number  cdl_optnumber_slow(lua_State *L, int arg, lua_Number def);
+extern char       *cdl_checklstring_slow(lua_State *L, int arg, size_t *l);
+extern char       *cdl_optlstring_slow(lua_State *L, int arg, char *def, size_t *l);
 
 /* ---- functions defined in cdlbridge.c ---- */
 const char *lua_pushvfstring(lua_State *L, const char *fmt, va_list ap);

@@ -282,8 +282,12 @@ func strengthenNodeKey(n *node) {
 }
 
 func storeValMode(dst, src *Value, mode byte) {
+	if mode&weakVal == 0 && src.tt&BIT_WEAK == 0 {
+		setobj(dst, src)
+		return
+	}
 	sv := slotVal(src)
-	*dst = sv
+	setobj(dst, &sv)
 	if mode&weakVal != 0 {
 		weakenVal(dst)
 	}

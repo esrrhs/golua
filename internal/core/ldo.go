@@ -250,7 +250,7 @@ func callhook(L *State, ci *CallInfo) {
 		pc := prev.savedpc - 1
 		if pc >= 0 {
 			p := clLvalue(&L.stack[prev.funcIdx]).p
-			if pc < len(p.code) && p.code[pc].Op == OP_TAILCALL {
+			if pc < len(p.code) && p.code[pc].Op() == OP_TAILCALL {
 				ci.callstatus |= CIST_TAIL
 				hook = hookTailCall
 			}
@@ -319,7 +319,7 @@ func moveresults(L *State, firstResult, res, nres, wanted int) int {
 		if nres == 0 { /* no results? */
 			setnilvalue(&L.stack[res]) /* adjust with nil */
 		} else {
-			L.stack[res] = L.stack[firstResult] /* move it to proper place */
+			setobj(&L.stack[res], &L.stack[firstResult]) /* move it to proper place */
 		}
 	case LUA_MULTRET:
 		// Results share the stack with their destination; copy is overlap-safe
@@ -386,9 +386,15 @@ func prepCallInfo(L *State, funcIdx, nret int, mask uint16, top int) *CallInfo {
 	ci.top = top
 	ci.savedpc = 0
 	ci.nExtraArgs = 0
-	ci.goCont = nil
-	ci.migrateFunc = nil
-	ci.cK = nil
+	if ci.goCont != nil {
+		ci.goCont = nil
+	}
+	if ci.migrateFunc != nil {
+		ci.migrateFunc = nil
+	}
+	if ci.cK != nil {
+		ci.cK = nil
+	}
 	ci.ypcall = false
 	return ci
 }
@@ -456,8 +462,12 @@ retry:
 		ci.savedpc = 0 /* starting point */
 		ci.callstatus = CIST_LUA
 		ci.nExtraArgs = nExtra /* Go bookkeeping for vararg debug; not in 5.3.4 CI */
-		ci.goCont = nil
-		ci.migrateFunc = nil
+		if ci.goCont != nil {
+			ci.goCont = nil
+		}
+		if ci.migrateFunc != nil {
+			ci.migrateFunc = nil
+		}
 		if L.hookmask&dbMaskCall != 0 {
 			callhook(L, ci)
 		}
@@ -522,6 +532,27 @@ func luaD_pcall(L *State, f func(), oldTop, ef int) int {
 	if status != LUA_OK { /* an error occurred? */
 		luaF_close(L, oldTop) /* close possible pending closures */
 		seterrorobj(L, status, oldTop)
+		L.ci = oldCI
+		L.allowhook = oldAllowHooks
+		L.nny = oldNny
+		luaD_shrinkstack(L)
+	}
+	L.errfunc = oldErrFunc
+	return status
+}
+
+// luaD_pcallCall specializes luaD_pcall + f_call (luaD_callnoyield) without
+// allocating a Go closure on every pcall / lua_pcall.
+func luaD_pcallCall(L *State, funcIdx, nResults, ef int) int {
+	oldCI := L.ci
+	oldAllowHooks := L.allowhook
+	oldNny := L.nny
+	oldErrFunc := L.errfunc
+	L.errfunc = ef
+	status := L.rawRunProtectedCall(funcIdx, nResults)
+	if status != LUA_OK {
+		luaF_close(L, funcIdx)
+		seterrorobj(L, status, funcIdx)
 		L.ci = oldCI
 		L.allowhook = oldAllowHooks
 		L.nny = oldNny

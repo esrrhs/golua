@@ -699,8 +699,15 @@ func (L *State) RawGetP(idx int, p unsafe.Pointer) int {
 
 // CreateTable creates a new empty table (lua_createtable).
 func (L *State) CreateTable(narr, nrec int) {
-	t := luaH_new(L)
 	L.checkStack(1)
+	if narr >= 0 && nrec >= 0 {
+		if t := luaH_newSized(L, uint32(narr), uint32(nrec)); t != nil {
+			sethvalue(&L.stack[L.top], t)
+			L.top++
+			return
+		}
+	}
+	t := luaH_new(L)
 	sethvalue(&L.stack[L.top], t)
 	L.top++
 	if narr > 0 || nrec > 0 {
@@ -1071,6 +1078,8 @@ func (L *State) pcallK(nargs, nresults, msgh int, k bool) int {
 		ci.ypcall = true /* CIST_YPCALL */
 		status = LUA_OK
 		savedLocal := L.nCcalls - L.baseCcalls
+		savedVM := L.inVM
+		savedNest := L.vmNest
 		func() {
 			L.errorJmp++ /* C: resume's errorJmp covers unprotected call */
 			defer func() {
@@ -1079,6 +1088,8 @@ func (L *State) pcallK(nargs, nresults, msgh int, k bool) int {
 				if r == nil {
 					return
 				}
+				L.inVM = savedVM
+				L.vmNest = savedNest
 				switch x := r.(type) {
 				case *yieldAbort, *migrateAbort, *closeSignal:
 					panic(x)
@@ -1119,9 +1130,7 @@ func (L *State) pcallK(nargs, nresults, msgh int, k bool) int {
 		}
 	} else {
 		/* conventional: C's f_call via luaD_pcall (noyield) */
-		status = luaD_pcall(L, func() {
-			luaD_callnoyield(L, funcIdx, nresults)
-		}, funcIdx, ef)
+		status = luaD_pcallCall(L, funcIdx, nresults, ef)
 	}
 	adjustresults(L, nresults) /* C always adjusts, including after error */
 	return status

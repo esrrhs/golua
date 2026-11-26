@@ -659,8 +659,8 @@ func constructor(ls *LexState, t *expdesc) {
 	}
 	check_match(ls, '}', '{', line)
 	lastlistfield(fs, &cc)
-	fs.f.code[pc].B = luaO_int2fb(uint32(cc.na))
-	fs.f.code[pc].C = luaO_int2fb(uint32(cc.nh))
+	fs.f.code[pc].setB(luaO_int2fb(uint32(cc.na)))
+	fs.f.code[pc].setC(luaO_int2fb(uint32(cc.nh)))
 }
 
 func parlist(ls *LexState) {
@@ -1306,7 +1306,7 @@ func exprstat(ls *LexState) {
 		assignment(ls, &v, 1)
 	} else {
 		check_condition(ls, v.v.k == VCALL, "syntax error")
-		getinstruction(fs, &v.v).C = 1
+		getinstruction(fs, &v.v).setC(1)
 	}
 }
 
@@ -1321,7 +1321,7 @@ func retstat(ls *LexState) {
 		if e.k == VCALL || e.k == VVARARG {
 			luaK_setmultret(fs, &e)
 			if e.k == VCALL && nret == 1 {
-				getinstruction(fs, &e).Op = OP_TAILCALL
+				getinstruction(fs, &e).setOp(OP_TAILCALL)
 			}
 			first = fs.nactvar
 			nret = LUA_MULTRET

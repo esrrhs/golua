@@ -35,32 +35,60 @@ package core
 ===========================================================================
 */
 
-// Instruction is the Go counterpart of Lua's Instruction word (5.3.4).
-type Instruction struct {
-	Op int
-	A  int
-	B  int // also Bx or sBx (biased) depending on the opcode
-	C  int
+// Instruction is PUC-Lua 5.3.4's packed 32-bit instruction word
+// (OP:6 A:8 C:9 B:9; Bx=C+B:18; Ax=C+B+A:26).
+type Instruction uint32
+
+func (i Instruction) Op() int  { return int(uint32(i) & 0x3F) }
+func (i Instruction) A() int   { return int((uint32(i) >> POS_A) & MAXARG_A) }
+func (i Instruction) C() int   { return int((uint32(i) >> POS_C) & MAXARG_C) }
+func (i Instruction) B() int   { return int((uint32(i) >> POS_B) & MAXARG_B) }
+func (i Instruction) Bx() int  { return int((uint32(i) >> POS_Bx) & MAXARG_Bx) }
+func (i Instruction) sBx() int { return int((uint32(i)>>POS_Bx)&MAXARG_Bx) - OFFSET_sBx }
+func (i Instruction) Ax() int  { return int((uint32(i) >> POS_Ax) & MAXARG_Ax) }
+
+func (i *Instruction) setOp(op int) {
+	*i = (*i &^ 0x3F) | Instruction(uint32(op)&0x3F)
+}
+func (i *Instruction) setA(a int) {
+	*i = (*i &^ (Instruction(MAXARG_A) << POS_A)) | (Instruction(uint32(a)&MAXARG_A) << POS_A)
+}
+func (i *Instruction) setB(b int) {
+	*i = (*i &^ (Instruction(MAXARG_B) << POS_B)) | (Instruction(uint32(b)&MAXARG_B) << POS_B)
+}
+func (i *Instruction) setC(c int) {
+	*i = (*i &^ (Instruction(MAXARG_C) << POS_C)) | (Instruction(uint32(c)&MAXARG_C) << POS_C)
+}
+func (i *Instruction) setBx(bx int) {
+	*i = (*i &^ (Instruction(MAXARG_Bx) << POS_Bx)) | (Instruction(uint32(bx)&MAXARG_Bx) << POS_Bx)
+}
+func (i *Instruction) setsBx(sbx int) {
+	i.setBx(sbx + OFFSET_sBx)
 }
 
 // newABC is CREATE_ABC.
 func newABC(op, a, b, c int) Instruction {
-	return Instruction{Op: op, A: a, B: b, C: c}
+	return Instruction((uint32(op) & 0x3F) |
+		((uint32(a) & MAXARG_A) << POS_A) |
+		((uint32(b) & MAXARG_B) << POS_B) |
+		((uint32(c) & MAXARG_C) << POS_C))
 }
 
 // newABx is CREATE_ABx.
 func newABx(op, a, bx int) Instruction {
-	return Instruction{Op: op, A: a, B: bx}
+	return Instruction((uint32(op) & 0x3F) |
+		((uint32(a) & MAXARG_A) << POS_A) |
+		((uint32(bx) & MAXARG_Bx) << POS_Bx))
 }
 
 // newAsBx builds an iAsBx instruction (C uses SETARG_sBx on CREATE_ABx).
 func newAsBx(op, a, sbx int) Instruction {
-	return Instruction{Op: op, A: a, B: sbx + OFFSET_sBx}
+	return newABx(op, a, sbx+OFFSET_sBx)
 }
 
-// newAx is CREATE_Ax (Ax stored in .A; struct fold of POS_Ax).
+// newAx is CREATE_Ax.
 func newAx(op, ax int) Instruction {
-	return Instruction{Op: op, A: ax}
+	return Instruction((uint32(op) & 0x3F) | ((uint32(ax) & MAXARG_Ax) << POS_Ax))
 }
 
 // Opcodes (lopcodes.h), ORDER OP — same order as PUC-Lua 5.3.4 (47 ops).

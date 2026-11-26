@@ -16,6 +16,7 @@ package core
 import (
 	"math"
 	"strings"
+	"unsafe"
 	"weak"
 )
 
@@ -334,6 +335,82 @@ func savestate(L *State, ci *CallInfo, pc int) {
 	L.top = ci.top
 }
 
+//go:noinline
+func vmGetSlow(L *State, ci *CallInfo, pc int, t, rc *Value, ra int) {
+	slot := vmFastGet(L, t, rc)
+	if slot != nil && !isempty(slot) {
+		if slot.tt&BIT_WEAK == 0 {
+			setobj(&L.stack[ra], slot)
+			return
+		}
+		if sv := slotVal(slot); !isempty(&sv) {
+			setobj(&L.stack[ra], &sv)
+			return
+		}
+	}
+	savestate(L, ci, pc)
+	luaV_finishget(L, t, rc, ra, slot)
+}
+
+//go:noinline
+func vmSetSlow(L *State, ci *CallInfo, pc int, t, rb, rc *Value) {
+	slot := vmFastGet(L, t, rb)
+	if slot != nil && !isempty(slot) {
+		luaH_setSlotVal(hvalue(t), slot, rc)
+		return
+	}
+	savestate(L, ci, pc)
+	luaV_finishset(L, t, rb, rc, slot)
+}
+
+//go:noinline
+func vmSelfSlow(L *State, ci *CallInfo, pc int, rb, rc *Value, ra int) {
+	var slot *Value
+	if ttistable(rb) {
+		slot = luaH_getstr(L, hvalue(rb), tsvalue(rc))
+		if !ttisnil(slot) {
+			if slot.tt&BIT_WEAK == 0 {
+				setobj(&L.stack[ra], slot)
+				return
+			}
+			if sv := slotVal(slot); !ttisnil(&sv) {
+				setobj(&L.stack[ra], &sv)
+				return
+			}
+		}
+	}
+	savestate(L, ci, pc)
+	luaV_finishget(L, rb, rc, ra, slot)
+}
+
+//go:noinline
+func vmBinOpSlow(L *State, ci *CallInfo, pc, op, ra int, rb, rc *Value) {
+	if !vmBinOp(L, op, &L.stack[ra], rb, rc) {
+		savestate(L, ci, pc)
+		luaT_trybinTM(L, rb, rc, ra, binOpTM(op))
+	}
+}
+
+const valSize = unsafe.Sizeof(Value{})
+
+func stkAt(stk *Value, idx int) *Value {
+	return (*Value)(unsafe.Add(unsafe.Pointer(stk), uintptr(idx)*valSize))
+}
+
+func rkValPtr(stk, kPtr *Value, base, x int) *Value {
+	if x&BITRK != 0 {
+		return (*Value)(unsafe.Add(unsafe.Pointer(kPtr), uintptr(x&^BITRK)*valSize))
+	}
+	return (*Value)(unsafe.Add(unsafe.Pointer(stk), uintptr(base+x)*valSize))
+}
+
+func rkValStk(stk, k []Value, base, x int) *Value {
+	if ISK(x) {
+		return &k[INDEXK(x)]
+	}
+	return &stk[base+x]
+}
+
 // luaV_execute is the main interpreter loop (lvm.c).
 func rkVal(L *State, base int, k []Value, x int) *Value {
 	if ISK(x) {
@@ -401,368 +478,561 @@ func forlimit(L *State, obj *Value, p *int64, step int64, stopnow *bool) bool {
 	return true
 }
 
+//go:noinline
+func luaH_newOpTable(L *State, b, c int) *Table {
+	if b == 0 && c == 0 {
+		return luaH_new(L)
+	}
+	narr, nrec := uint32(luaO_fb2int(b)), uint32(luaO_fb2int(c))
+	if t := luaH_newSized(L, narr, nrec); t != nil {
+		return t
+	}
+	t := luaH_new(L)
+	luaH_resize(L, t, narr, nrec)
+	return t
+}
+
 func luaV_execute(L *State, ci *CallInfo) {
 	/* C sets CIST_FRESH here; Go sets it in luaD_call instead.
 	   FLAG goroutine/sync-yield: resume re-enters execute on the yielded
 	   frame without C's unroll. FRESH on that frame would make OP_RETURN
 	   exit the VM and skip parent Lua frames (breaks coroutine.wrap
 	   generators). luaD_call still marks true fresh invocations. */
-	prevVM := L.inVM
 	L.inVM = true
 	L.vmNest++
-	defer func() {
-		L.vmNest--
-		L.inVM = prevVM
-	}()
 	var (
-		cl   *LClosure
-		code []Instruction
-		k    []Value
-		pc   int
-		base int
+		cl     *LClosure
+		code   []Instruction
+		k      []Value
+		kPtr   *Value
+		stkPtr *Value
+		pc     int
+		base   int
 	)
 	var trap bool
 	restart := true
 	for restart {
 		restart = false
-		cl = clLvalue(&L.stack[ci.funcIdx])
+		stkPtr = unsafe.SliceData(L.stack)
+		cl = clLvalue(stkAt(stkPtr, ci.funcIdx))
 		code = cl.p.code
 		k = cl.p.k
+		kPtr = unsafe.SliceData(k)
 		pc = ci.savedpc
-		// A frame base is an index, not a pointer into the growable stack.
-		// Only frame creation/tail-call merging changes it; both restart here.
 		base = ci.base
 		trap = L.hookmask != 0
 		if trap {
 			trap = luaG_tracecall(L, ci)
+			stkPtr = unsafe.SliceData(L.stack)
 		}
 	loop:
 		for {
-			/* 5.3 has no trap bit: vmfetch checks hookmask every
-			   instruction. We keep the 5.4 local 'trap' but must
-			   honour ci.trap that setTraps (lua_sethook) sets, or a
-			   mid-chunk debug.sethook never fires (db.lua hooks). */
-			if L.interrupted.Load() {
-				L.interrupted.Store(false)
-				L.SetInterruptHook()
-				trap = true
-			}
 			if ci.trap {
 				trap = true
 			}
 			if trap {
 				trap = luaG_traceexec(L, ci, pc)
+				stkPtr = unsafe.SliceData(L.stack)
 			}
 			i := code[pc]
 			pc++
-			/* C vmfetch: i = *(ci->u.l.savedpc++); keep savedpc past
-			   the current insn so luaG_runerror/currentline see it
-			   even when the opcode raises an error. */
-			ci.savedpc = pc
-			ra := base + i.A
+			ra := base + i.A()
+			raPtr := stkAt(stkPtr, ra)
 
-			switch i.Op {
+			switch i.Op() {
 			case OP_MOVE:
-				L.stack[ra] = L.stack[base+i.B]
+				*raPtr = *stkAt(stkPtr, base+i.B())
 			case OP_LOADK:
-				L.stack[ra] = k[i.B]
+				*raPtr = *stkAt(kPtr, i.Bx())
 			case OP_LOADKX:
-				L.stack[ra] = k[code[pc].A]
+				*raPtr = *stkAt(kPtr, code[pc].Ax())
 				pc++
 			case OP_LOADBOOL:
-				if i.B != 0 {
-					setbtvalue(&L.stack[ra])
+				if i.B() != 0 {
+					setbtvalue(raPtr)
 				} else {
-					setbfvalue(&L.stack[ra])
+					setbfvalue(raPtr)
 				}
-				if i.C != 0 {
+				if i.C() != 0 {
 					pc++
 				}
 			case OP_LOADNIL:
-				for b := i.B; b >= 0; b-- {
-					setnilvalue(&L.stack[ra])
+				for b := i.B(); b >= 0; b-- {
+					setnilvalue(stkAt(stkPtr, ra))
 					ra++
 				}
 			case OP_GETUPVAL:
-				L.stack[ra] = *upvalValue(cl.upvals[i.B])
+				*raPtr = *upvalValue(cl.upvals[i.B()])
 			case OP_GETTABUP:
-				upval := upvalValue(cl.upvals[i.B])
-				rc := rkVal(L, base, k, i.C)
-				slot := vmFastGet(L, upval, rc)
-				if slot != nil && !isempty(slot) {
-					if sv := slotVal(slot); !isempty(&sv) {
-						L.stack[ra] = sv
-					} else {
-						savestate(L, ci, pc)
-						luaV_finishget(L, upval, rc, ra, slot)
-						base = ci.base
+				upval := upvalValue(cl.upvals[i.B()])
+				rc := rkValPtr(stkPtr, kPtr, base, i.C())
+				if upval.tt == ctb(LUA_VTABLE) {
+					t := hvalue(upval)
+					if t.metatable == nil {
+						if rc.tt == shrstrKeytt {
+							nodes := t.nodes
+							key := tsvalue(rc)
+							n := int(key.hash) & ((1 << t.lsizenode) - 1)
+							for {
+								nd := &nodes[n]
+								if nd.keytt == shrstrKeytt && (nd.kp == rc.p || luaS_eqshrstr((*TString)(nd.kp), key)) {
+									if !isempty(&nd.val) {
+										*raPtr = nd.val
+										continue loop
+									}
+									setnilvalue(raPtr)
+									continue loop
+								}
+								if nd.next == 0 {
+									setnilvalue(raPtr)
+									continue loop
+								}
+								n += int(nd.next)
+							}
+						} else if rc.tt == LUA_VNUMINT {
+							if idx := uint64(rc.i) - 1; idx < uint64(t.sizearray) {
+								*raPtr = t.array[idx]
+								continue
+							}
+						}
 					}
-				} else {
-					savestate(L, ci, pc)
-					luaV_finishget(L, upval, rc, ra, slot)
-					base = ci.base
 				}
+				vmGetSlow(L, ci, pc, upval, rc, ra)
+				base = ci.base
+				stkPtr = unsafe.SliceData(L.stack)
 			case OP_GETTABLE:
-				rb := &L.stack[base+i.B]
-				rc := rkVal(L, base, k, i.C)
-				slot := vmFastGet(L, rb, rc)
-				if slot != nil && !isempty(slot) {
-					if sv := slotVal(slot); !isempty(&sv) {
-						L.stack[ra] = sv
-					} else {
-						savestate(L, ci, pc)
-						luaV_finishget(L, rb, rc, ra, slot)
-						base = ci.base
+				rb := stkAt(stkPtr, base+i.B())
+				rc := rkValPtr(stkPtr, kPtr, base, i.C())
+				if rb.tt == ctb(LUA_VTABLE) {
+					t := hvalue(rb)
+					if t.metatable == nil {
+						if rc.tt == LUA_VNUMINT {
+							if idx := uint64(rc.i) - 1; idx < uint64(t.sizearray) {
+								*raPtr = t.array[idx]
+								continue
+							}
+						} else if rc.tt == shrstrKeytt {
+							nodes := t.nodes
+							key := tsvalue(rc)
+							n := int(key.hash) & ((1 << t.lsizenode) - 1)
+							for {
+								nd := &nodes[n]
+								if nd.keytt == shrstrKeytt && (nd.kp == rc.p || luaS_eqshrstr((*TString)(nd.kp), key)) {
+									if !isempty(&nd.val) {
+										*raPtr = nd.val
+										continue loop
+									}
+									setnilvalue(raPtr)
+									continue loop
+								}
+								if nd.next == 0 {
+									setnilvalue(raPtr)
+									continue loop
+								}
+								n += int(nd.next)
+							}
+						}
 					}
-				} else {
-					savestate(L, ci, pc)
-					luaV_finishget(L, rb, rc, ra, slot)
-					base = ci.base
 				}
+				vmGetSlow(L, ci, pc, rb, rc, ra)
+				base = ci.base
+				stkPtr = unsafe.SliceData(L.stack)
 			case OP_SETTABUP:
-				upval := upvalValue(cl.upvals[i.A])
-				rb := rkVal(L, base, k, i.B)
-				rc := rkVal(L, base, k, i.C)
-				slot := vmFastGet(L, upval, rb)
-				if slot != nil && !isempty(slot) {
-					luaH_setSlotVal(hvalue(upval), slot, rc)
-				} else {
-					savestate(L, ci, pc)
-					luaV_finishset(L, upval, rb, rc, slot)
-					base = ci.base
+				upval := upvalValue(cl.upvals[i.A()])
+				rb := rkValPtr(stkPtr, kPtr, base, i.B())
+				rc := rkValPtr(stkPtr, kPtr, base, i.C())
+				if upval.tt == ctb(LUA_VTABLE) {
+					t := hvalue(upval)
+					if t.metatable == nil && !t.isMT && rb.tt == shrstrKeytt {
+						nodes := t.nodes
+						key := tsvalue(rb)
+						n := int(key.hash) & ((1 << t.lsizenode) - 1)
+						for {
+							nd := &nodes[n]
+							if nd.keytt == shrstrKeytt && (nd.kp == rb.p || luaS_eqshrstr((*TString)(nd.kp), key)) {
+								if !isempty(&nd.val) {
+									nd.val = *rc
+									continue loop
+								}
+								break
+							}
+							if nd.next == 0 {
+								break
+							}
+							n += int(nd.next)
+						}
+					}
 				}
+				vmSetSlow(L, ci, pc, upval, rb, rc)
+				base = ci.base
+				stkPtr = unsafe.SliceData(L.stack)
 			case OP_SETUPVAL:
-				*upvalValue(cl.upvals[i.B]) = L.stack[ra]
+				*upvalValue(cl.upvals[i.B()]) = *raPtr
 			case OP_SETTABLE:
-				rb := rkVal(L, base, k, i.B)
-				rc := rkVal(L, base, k, i.C)
-				slot := vmFastGet(L, &L.stack[ra], rb)
-				if slot != nil && !isempty(slot) {
-					luaH_setSlotVal(hvalue(&L.stack[ra]), slot, rc)
-				} else {
-					savestate(L, ci, pc)
-					luaV_finishset(L, &L.stack[ra], rb, rc, slot)
-					base = ci.base
+				rb := rkValPtr(stkPtr, kPtr, base, i.B())
+				rc := rkValPtr(stkPtr, kPtr, base, i.C())
+				if raPtr.tt == ctb(LUA_VTABLE) {
+					t := hvalue(raPtr)
+					if t.metatable == nil && !t.isMT {
+						if rb.tt == LUA_VNUMINT {
+							if idx := uint64(rb.i) - 1; idx < uint64(t.sizearray) {
+								slot := &t.array[idx]
+								if isempty(slot) {
+									t.flags = 0
+									t.modeCached = false
+								}
+								*slot = *rc
+								continue
+							}
+						} else if rb.tt == shrstrKeytt && !isdummy(t) {
+							nodes := t.nodes
+							key := tsvalue(rb)
+							n := int(key.hash) & ((1 << t.lsizenode) - 1)
+							nd := &nodes[n]
+							if nd.keytt == LUA_VNIL {
+								nd.keytt = shrstrKeytt
+								nd.kp = rb.p
+								nd.val = *rc
+								t.flags = 0
+								t.modeCached = false
+								continue
+							}
+							for {
+								nd = &nodes[n]
+								if nd.keytt == shrstrKeytt && (nd.kp == rb.p || luaS_eqshrstr((*TString)(nd.kp), key)) {
+									if !isempty(&nd.val) {
+										nd.val = *rc
+										continue loop
+									}
+									break
+								}
+								if nd.next == 0 {
+									break
+								}
+								n += int(nd.next)
+							}
+						}
+					}
 				}
+				vmSetSlow(L, ci, pc, raPtr, rb, rc)
+				base = ci.base
+				stkPtr = unsafe.SliceData(L.stack)
 			case OP_NEWTABLE:
-				b, c := i.B, i.C
-				t := luaH_new(L)
-				sethvalue(&L.stack[ra], t)
-				if b != 0 || c != 0 {
-					luaH_resize(L, t, uint32(luaO_fb2int(b)), uint32(luaO_fb2int(c)))
-				}
-				/* PUC luaC_checkGC after allocation; metamethod may run Lua. */
 				ci.savedpc = pc
+				sethvalue(raPtr, luaH_newOpTable(L, i.B(), i.C()))
 				if L.gcAfterAlloc() {
+					stkPtr = unsafe.SliceData(L.stack)
 					continue
 				}
 			case OP_SELF:
-				/* C: luaV_fastget(..., luaH_getstr); key must be a string. */
-				rb := &L.stack[base+i.B]
-				L.stack[ra+1] = *rb
-				rc := rkVal(L, base, k, i.C)
-				var slot *Value
+				rb := stkAt(stkPtr, base+i.B())
+				*stkAt(stkPtr, ra+1) = *rb
+				rc := rkValPtr(stkPtr, kPtr, base, i.C())
 				if ttistable(rb) {
-					slot = luaH_getstr(L, hvalue(rb), tsvalue(rc))
-					if !ttisnil(slot) {
-						if sv := slotVal(slot); !ttisnil(&sv) {
-							L.stack[ra] = sv
-						} else {
-							savestate(L, ci, pc)
-							luaV_finishget(L, rb, rc, ra, slot)
-							base = ci.base
+					t := hvalue(rb)
+					if t.metatable == nil && rc.tt == shrstrKeytt {
+						nodes := t.nodes
+						key := tsvalue(rc)
+						n := int(key.hash) & ((1 << t.lsizenode) - 1)
+						for {
+							nd := &nodes[n]
+							if nd.keytt == shrstrKeytt && (nd.kp == rc.p || luaS_eqshrstr((*TString)(nd.kp), key)) {
+								*raPtr = nd.val
+								continue loop
+							}
+							if nd.next == 0 {
+								setnilvalue(raPtr)
+								continue loop
+							}
+							n += int(nd.next)
 						}
-					} else {
-						savestate(L, ci, pc)
-						luaV_finishget(L, rb, rc, ra, slot)
-						base = ci.base
 					}
-				} else {
-					savestate(L, ci, pc)
-					luaV_finishget(L, rb, rc, ra, nil)
-					base = ci.base
 				}
-			case OP_ADD, OP_SUB, OP_MUL, OP_MOD, OP_POW, OP_DIV, OP_IDIV,
-				OP_BAND, OP_BOR, OP_BXOR, OP_SHL, OP_SHR:
-				rb := rkVal(L, base, k, i.B)
-				rc := rkVal(L, base, k, i.C)
-				/* Integer arithmetic is the common path for loops; do it
-				   here so we skip vmBinOp's second opcode switch. */
+				vmSelfSlow(L, ci, pc, rb, rc, ra)
+				base = ci.base
+				stkPtr = unsafe.SliceData(L.stack)
+			case OP_ADD:
+				rb := rkValPtr(stkPtr, kPtr, base, i.B())
+				rc := rkValPtr(stkPtr, kPtr, base, i.C())
 				if ttisinteger(rb) && ttisinteger(rc) {
-					switch i.Op {
-					case OP_ADD:
-						setivalue(&L.stack[ra], ivalue(rb)+ivalue(rc))
-						continue
-					case OP_SUB:
-						setivalue(&L.stack[ra], ivalue(rb)-ivalue(rc))
-						continue
-					case OP_MUL:
-						setivalue(&L.stack[ra], ivalue(rb)*ivalue(rc))
-						continue
-					case OP_MOD:
-						setivalue(&L.stack[ra], luaV_mod(L, ivalue(rb), ivalue(rc)))
-						continue
-					case OP_IDIV:
-						setivalue(&L.stack[ra], luaV_div(L, ivalue(rb), ivalue(rc)))
-						continue
-					case OP_BAND:
-						setivalue(&L.stack[ra], ivalue(rb)&ivalue(rc))
-						continue
-					case OP_BOR:
-						setivalue(&L.stack[ra], ivalue(rb)|ivalue(rc))
-						continue
-					case OP_BXOR:
-						setivalue(&L.stack[ra], ivalue(rb)^ivalue(rc))
-						continue
-					case OP_SHL:
-						setivalue(&L.stack[ra], luaV_shiftl(ivalue(rb), ivalue(rc)))
-						continue
-					case OP_SHR:
-						setivalue(&L.stack[ra], luaV_shiftl(ivalue(rb), -ivalue(rc)))
-						continue
+					setivalue(raPtr, ivalue(rb)+ivalue(rc))
+					continue
+				}
+				vmBinOpSlow(L, ci, pc, OP_ADD, ra, rb, rc)
+				base = ci.base
+				stkPtr = unsafe.SliceData(L.stack)
+			case OP_SUB:
+				rb := rkValPtr(stkPtr, kPtr, base, i.B())
+				rc := rkValPtr(stkPtr, kPtr, base, i.C())
+				if ttisinteger(rb) && ttisinteger(rc) {
+					setivalue(raPtr, ivalue(rb)-ivalue(rc))
+					continue
+				}
+				vmBinOpSlow(L, ci, pc, OP_SUB, ra, rb, rc)
+				base = ci.base
+				stkPtr = unsafe.SliceData(L.stack)
+			case OP_MUL:
+				rb := rkValPtr(stkPtr, kPtr, base, i.B())
+				rc := rkValPtr(stkPtr, kPtr, base, i.C())
+				if ttisinteger(rb) && ttisinteger(rc) {
+					setivalue(raPtr, ivalue(rb)*ivalue(rc))
+					continue
+				}
+				vmBinOpSlow(L, ci, pc, OP_MUL, ra, rb, rc)
+				base = ci.base
+				stkPtr = unsafe.SliceData(L.stack)
+			case OP_MOD:
+				rb := rkValPtr(stkPtr, kPtr, base, i.B())
+				rc := rkValPtr(stkPtr, kPtr, base, i.C())
+				if ttisinteger(rb) && ttisinteger(rc) {
+					ic := ivalue(rc)
+					if ic == 0 {
+						ci.savedpc = pc
 					}
+					setivalue(raPtr, luaV_mod(L, ivalue(rb), ic))
+					continue
 				}
-				if !vmBinOp(L, i.Op, &L.stack[ra], rb, rc) {
-					savestate(L, ci, pc)
-					tm := binOpTM(i.Op)
-					luaT_trybinTM(L, rb, rc, ra, tm)
-					base = ci.base
+				vmBinOpSlow(L, ci, pc, OP_MOD, ra, rb, rc)
+				base = ci.base
+				stkPtr = unsafe.SliceData(L.stack)
+			case OP_IDIV:
+				rb := rkValPtr(stkPtr, kPtr, base, i.B())
+				rc := rkValPtr(stkPtr, kPtr, base, i.C())
+				if ttisinteger(rb) && ttisinteger(rc) {
+					ic := ivalue(rc)
+					if ic == 0 {
+						ci.savedpc = pc
+					}
+					setivalue(raPtr, luaV_div(L, ivalue(rb), ic))
+					continue
 				}
+				vmBinOpSlow(L, ci, pc, OP_IDIV, ra, rb, rc)
+				base = ci.base
+				stkPtr = unsafe.SliceData(L.stack)
+			case OP_POW, OP_DIV:
+				rb := rkValPtr(stkPtr, kPtr, base, i.B())
+				rc := rkValPtr(stkPtr, kPtr, base, i.C())
+				vmBinOpSlow(L, ci, pc, i.Op(), ra, rb, rc)
+				base = ci.base
+				stkPtr = unsafe.SliceData(L.stack)
+			case OP_BAND:
+				rb := rkValPtr(stkPtr, kPtr, base, i.B())
+				rc := rkValPtr(stkPtr, kPtr, base, i.C())
+				if ttisinteger(rb) && ttisinteger(rc) {
+					setivalue(raPtr, ivalue(rb)&ivalue(rc))
+					continue
+				}
+				vmBinOpSlow(L, ci, pc, OP_BAND, ra, rb, rc)
+				base = ci.base
+				stkPtr = unsafe.SliceData(L.stack)
+			case OP_BOR:
+				rb := rkValPtr(stkPtr, kPtr, base, i.B())
+				rc := rkValPtr(stkPtr, kPtr, base, i.C())
+				if ttisinteger(rb) && ttisinteger(rc) {
+					setivalue(raPtr, ivalue(rb)|ivalue(rc))
+					continue
+				}
+				vmBinOpSlow(L, ci, pc, OP_BOR, ra, rb, rc)
+				base = ci.base
+				stkPtr = unsafe.SliceData(L.stack)
+			case OP_BXOR:
+				rb := rkValPtr(stkPtr, kPtr, base, i.B())
+				rc := rkValPtr(stkPtr, kPtr, base, i.C())
+				if ttisinteger(rb) && ttisinteger(rc) {
+					setivalue(raPtr, ivalue(rb)^ivalue(rc))
+					continue
+				}
+				vmBinOpSlow(L, ci, pc, OP_BXOR, ra, rb, rc)
+				base = ci.base
+				stkPtr = unsafe.SliceData(L.stack)
+			case OP_SHL:
+				rb := rkValPtr(stkPtr, kPtr, base, i.B())
+				rc := rkValPtr(stkPtr, kPtr, base, i.C())
+				if ttisinteger(rb) && ttisinteger(rc) {
+					setivalue(raPtr, luaV_shiftl(ivalue(rb), ivalue(rc)))
+					continue
+				}
+				vmBinOpSlow(L, ci, pc, OP_SHL, ra, rb, rc)
+				base = ci.base
+				stkPtr = unsafe.SliceData(L.stack)
+			case OP_SHR:
+				rb := rkValPtr(stkPtr, kPtr, base, i.B())
+				rc := rkValPtr(stkPtr, kPtr, base, i.C())
+				if ttisinteger(rb) && ttisinteger(rc) {
+					setivalue(raPtr, luaV_shiftl(ivalue(rb), -ivalue(rc)))
+					continue
+				}
+				vmBinOpSlow(L, ci, pc, OP_SHR, ra, rb, rc)
+				base = ci.base
+				stkPtr = unsafe.SliceData(L.stack)
 			case OP_UNM:
-				rb := &L.stack[base+i.B]
+				rb := stkAt(stkPtr, base+i.B())
 				if ttisinteger(rb) {
-					setivalue(&L.stack[ra], -ivalue(rb))
+					setivalue(raPtr, -ivalue(rb))
 				} else {
 					var nb float64
 					if luaV_tonumber_(L, rb, &nb) {
-						setfltvalue(&L.stack[ra], -nb)
+						setfltvalue(raPtr, -nb)
 					} else {
 						savestate(L, ci, pc)
 						luaT_trybinTM(L, rb, rb, ra, TM_UNM)
 						base = ci.base
+						stkPtr = unsafe.SliceData(L.stack)
 					}
 				}
 			case OP_BNOT:
-				rb := &L.stack[base+i.B]
+				rb := stkAt(stkPtr, base+i.B())
 				var ib int64
 				if tointeger(L, rb, &ib) {
-					setivalue(&L.stack[ra], ^ib)
+					setivalue(raPtr, ^ib)
 				} else {
 					savestate(L, ci, pc)
 					luaT_trybinTM(L, rb, rb, ra, TM_BNOT)
 					base = ci.base
+					stkPtr = unsafe.SliceData(L.stack)
 				}
 			case OP_NOT:
-				rb := &L.stack[base+i.B]
+				rb := stkAt(stkPtr, base+i.B())
 				if l_isfalse(rb) {
-					setbtvalue(&L.stack[ra])
+					setbtvalue(raPtr)
 				} else {
-					setbfvalue(&L.stack[ra])
+					setbfvalue(raPtr)
 				}
 			case OP_LEN:
 				savestate(L, ci, pc)
-				luaV_objlen(L, ra, &L.stack[base+i.B])
+				luaV_objlen(L, ra, stkAt(stkPtr, base+i.B()))
 				base = ci.base
+				stkPtr = unsafe.SliceData(L.stack)
 			case OP_CONCAT:
-				/* Like PUC 5.3 Protect / 5.4 ProtectNT: mark operand end in
-				   L.top, save pc, but do NOT reset top to ci.top (savestate
-				   would) before luaV_concat sees the operands. */
-				b, c := i.B, i.C
+				b, c := i.B(), i.C()
 				L.top = base + c + 1
 				ci.savedpc = pc
 				luaV_concat(L, c-b+1)
 				base = ci.base
-				ra = base + i.A
-				L.stack[ra] = L.stack[base+b]
+				stkPtr = unsafe.SliceData(L.stack)
+				ra = base + i.A()
+				*stkAt(stkPtr, ra) = *stkAt(stkPtr, base+b)
 				L.top = ci.top
-				/* concatenation allocates; programs may wait on the collector */
 				if L.gcAfterAlloc() {
+					stkPtr = unsafe.SliceData(L.stack)
 					continue
 				}
 			case OP_JMP:
-				if i.A != 0 {
-					luaF_close(L, base+i.A-1)
+				if a := i.A(); a != 0 {
+					luaF_close(L, base+a-1)
 				}
-				pc += sBx(i.B)
+				off := i.sBx()
+				pc += off
+				if off <= 0 && L.interrupted.Load() {
+					L.interrupted.Store(false)
+					ci.savedpc = pc
+					L.SetInterruptHook()
+					trap = true
+				}
 			case OP_EQ:
-				rb := rkVal(L, base, k, i.B)
-				rc := rkVal(L, base, k, i.C)
+				rb := rkValPtr(stkPtr, kPtr, base, i.B())
+				rc := rkValPtr(stkPtr, kPtr, base, i.C())
 				savestate(L, ci, pc)
 				eq := luaV_equalobj(L, rb, rc)
 				base = ci.base
-				if (eq && i.A != 0) || (!eq && i.A == 0) {
+				stkPtr = unsafe.SliceData(L.stack)
+				if eq == (i.A() != 0) {
 					ji := code[pc]
 					pc++
-					if ji.A != 0 {
-						luaF_close(L, base+ji.A-1)
+					if ja := ji.A(); ja != 0 {
+						luaF_close(L, base+ja-1)
 					}
-					pc += sBx(ji.B)
+					pc += ji.sBx()
 				} else {
 					pc++
 				}
-			case OP_LT, OP_LE:
-				/* 5.3.4 OP_LT / OP_LE: Protect + donextjump (same shape as EQ). */
-				rb := rkVal(L, base, k, i.B)
-				rc := rkVal(L, base, k, i.C)
-				savestate(L, ci, pc)
+			case OP_LT:
+				rb := rkValPtr(stkPtr, kPtr, base, i.B())
+				rc := rkValPtr(stkPtr, kPtr, base, i.C())
 				var res bool
-				if i.Op == OP_LT {
-					res = luaV_lessthan(L, rb, rc)
+				if ttisinteger(rb) && ttisinteger(rc) {
+					res = ivalue(rb) < ivalue(rc)
 				} else {
-					res = luaV_lessequal(L, rb, rc)
+					savestate(L, ci, pc)
+					res = luaV_lessthan(L, rb, rc)
+					base = ci.base
+					stkPtr = unsafe.SliceData(L.stack)
 				}
-				base = ci.base
-				if (res && i.A != 0) || (!res && i.A == 0) {
+				if res == (i.A() != 0) {
 					ji := code[pc]
 					pc++
-					if ji.A != 0 {
-						luaF_close(L, base+ji.A-1)
+					if ja := ji.A(); ja != 0 {
+						luaF_close(L, base+ja-1)
 					}
-					pc += sBx(ji.B)
+					pc += ji.sBx()
+				} else {
+					pc++
+				}
+			case OP_LE:
+				rb := rkValPtr(stkPtr, kPtr, base, i.B())
+				rc := rkValPtr(stkPtr, kPtr, base, i.C())
+				var res bool
+				if ttisinteger(rb) && ttisinteger(rc) {
+					res = ivalue(rb) <= ivalue(rc)
+				} else {
+					savestate(L, ci, pc)
+					res = luaV_lessequal(L, rb, rc)
+					base = ci.base
+					stkPtr = unsafe.SliceData(L.stack)
+				}
+				if res == (i.A() != 0) {
+					ji := code[pc]
+					pc++
+					if ja := ji.A(); ja != 0 {
+						luaF_close(L, base+ja-1)
+					}
+					pc += ji.sBx()
 				} else {
 					pc++
 				}
 			case OP_TEST:
-				cond := !l_isfalse(&L.stack[ra])
-				if (i.C != 0 && !cond) || (i.C == 0 && cond) {
+				cond := !l_isfalse(raPtr)
+				if cond != (i.C() != 0) {
 					pc++
 				} else {
 					ji := code[pc]
 					pc++
-					if ji.A != 0 {
-						luaF_close(L, base+ji.A-1)
+					if ja := ji.A(); ja != 0 {
+						luaF_close(L, base+ja-1)
 					}
-					pc += sBx(ji.B)
+					pc += ji.sBx()
 				}
 			case OP_TESTSET:
-				rb := &L.stack[base+i.B]
+				rb := stkAt(stkPtr, base+i.B())
 				cond := !l_isfalse(rb)
-				if (i.C != 0 && !cond) || (i.C == 0 && cond) {
+				if cond != (i.C() != 0) {
 					pc++
 				} else {
-					L.stack[ra] = *rb
+					*raPtr = *rb
 					ji := code[pc]
 					pc++
-					if ji.A != 0 {
-						luaF_close(L, base+ji.A-1)
+					if ja := ji.A(); ja != 0 {
+						luaF_close(L, base+ja-1)
 					}
-					pc += sBx(ji.B)
+					pc += ji.sBx()
 				}
 			case OP_CALL:
-				b := i.B
-				nresults := i.C - 1
+				b := i.B()
+				nresults := i.C() - 1
 				if b != 0 {
 					L.top = ra + b /* else previous instruction set top */
 				}
 				ci.savedpc = pc
 				if luaD_precall(L, ra, nresults) != 0 { /* C function? */
-					if L.fastYield { /* FLAG: Go-only yield early-return; not in 5.3.4 lvm.c */
-						/* yield already set top; do not apply ci.top */
+					if L.fastYield {
+						L.vmNest--
+						L.inVM = L.vmNest > 0
 						return
 					}
 					if nresults >= 0 {
 						L.top = ci.top /* adjust results */
 					}
+					stkPtr = unsafe.SliceData(L.stack)
 					trap = ci.trap || L.hookmask != 0
 				} else { /* Lua function */
 					ci = L.ci
@@ -770,47 +1040,45 @@ func luaV_execute(L *State, ci *CallInfo) {
 					break loop /* restart luaV_execute over new Lua function */
 				}
 			case OP_TAILCALL:
-				/* 5.3.4 lvm.c: precall; if Lua, merge called frame into caller. */
-				b := i.B
+				b := i.B()
 				if b != 0 {
 					L.top = ra + b /* else previous instruction set top */
 				}
 				ci.savedpc = pc
 				if luaD_precall(L, ra, LUA_MULTRET) != 0 { /* C function? */
-					if L.fastYield { /* FLAG: Go-only; not in 5.3.4 */
+					if L.fastYield {
+						L.vmNest--
+						L.inVM = L.vmNest > 0
 						return
 					}
+					stkPtr = unsafe.SliceData(L.stack)
 					trap = ci.trap || L.hookmask != 0
-					/* fall through to next opcode (RETURN) like C */
 				} else {
-					/* tail call: put called frame (n) in place of caller one (o) */
+					stkPtr = unsafe.SliceData(L.stack)
 					nci := L.ci     /* called frame */
 					oci := nci.prev /* caller frame */
 					nfunc := nci.funcIdx
 					ofunc := oci.funcIdx
-					/* last stack slot filled by 'precall' */
-					lim := nci.base + int(clLvalue(&L.stack[nfunc]).p.numparams)
-					/* close all upvalues from previous call */
+					lim := nci.base + int(clLvalue(stkAt(stkPtr, nfunc)).p.numparams)
 					if cl.p.sizep > 0 {
 						luaF_close(L, oci.base)
 					}
-					/* move new frame into old one */
 					for aux := 0; nfunc+aux < lim; aux++ {
-						L.stack[ofunc+aux] = L.stack[nfunc+aux]
+						*stkAt(stkPtr, ofunc+aux) = *stkAt(stkPtr, nfunc+aux)
 					}
-					oci.base = ofunc + (nci.base - nfunc) /* correct base */
+					oci.base = ofunc + (nci.base - nfunc)
 					L.top = ofunc + (L.top - nfunc)
-					oci.top = L.top /* correct top */
+					oci.top = L.top
 					oci.savedpc = nci.savedpc
-					oci.callstatus |= CIST_TAIL     /* function was tail called */
-					oci.nExtraArgs = nci.nExtraArgs /* FLAG: Go CI field; not in 5.3.4 CallInfo */
-					L.ci = oci                      /* remove new frame */
+					oci.callstatus |= CIST_TAIL
+					oci.nExtraArgs = nci.nExtraArgs
+					L.ci = oci
 					ci = oci
 					restart = true
-					break loop /* restart luaV_execute over new Lua function */
+					break loop
 				}
 			case OP_RETURN:
-				b := i.B
+				b := i.B()
 				ci.savedpc = pc
 				if cl.p.sizep > 0 {
 					luaF_close(L, base)
@@ -820,10 +1088,11 @@ func luaV_execute(L *State, ci *CallInfo) {
 					nres = L.top - ra
 				}
 				bpos := luaD_poscall(L, ci, ra, nres)
-				if ci.callstatus&CIST_FRESH != 0 { /* local 'ci' still from callee */
-					return /* external invocation: return */
+				if ci.callstatus&CIST_FRESH != 0 {
+					L.vmNest--
+					L.inVM = L.vmNest > 0
+					return
 				}
-				/* invocation via reentry: continue execution */
 				ci = L.ci
 				if bpos != 0 {
 					L.top = ci.top
@@ -831,94 +1100,117 @@ func luaV_execute(L *State, ci *CallInfo) {
 				restart = true
 				break loop
 			case OP_FORLOOP:
-				if ttisinteger(&L.stack[ra]) {
-					step := ivalue(&L.stack[ra+2])
-					idx := ivalue(&L.stack[ra]) + step
-					limit := ivalue(&L.stack[ra+1])
-					goon := false
+				if ttisinteger(raPtr) {
+					step := ivalue(stkAt(stkPtr, ra+2))
+					idx := ivalue(raPtr) + step
+					limit := ivalue(stkAt(stkPtr, ra+1))
+					var goon bool
 					if step > 0 {
 						goon = idx <= limit
 					} else {
 						goon = limit <= idx
 					}
 					if goon {
-						pc += sBx(i.B)
-						setivalue(&L.stack[ra], idx)
-						setivalue(&L.stack[ra+3], idx)
+						pc += i.sBx()
+						setivalue(raPtr, idx)
+						setivalue(stkAt(stkPtr, ra+3), idx)
+						if L.interrupted.Load() {
+							L.interrupted.Store(false)
+							ci.savedpc = pc
+							L.SetInterruptHook()
+							trap = true
+						}
 					}
 				} else {
-					step := fltvalue(&L.stack[ra+2])
-					idx := fltvalue(&L.stack[ra]) + step
-					limit := fltvalue(&L.stack[ra+1])
-					goon := false
+					step := fltvalue(stkAt(stkPtr, ra+2))
+					idx := fltvalue(raPtr) + step
+					limit := fltvalue(stkAt(stkPtr, ra+1))
+					var goon bool
 					if step > 0 {
 						goon = idx <= limit
 					} else {
 						goon = limit <= idx
 					}
 					if goon {
-						pc += sBx(i.B)
-						setfltvalue(&L.stack[ra], idx)
-						setfltvalue(&L.stack[ra+3], idx)
+						pc += i.sBx()
+						setfltvalue(raPtr, idx)
+						setfltvalue(stkAt(stkPtr, ra+3), idx)
+						if L.interrupted.Load() {
+							L.interrupted.Store(false)
+							ci.savedpc = pc
+							L.SetInterruptHook()
+							trap = true
+						}
 					}
 				}
 			case OP_FORPREP:
+				ci.savedpc = pc
 				forprep(L, ra)
-				pc += sBx(i.B)
+				pc += i.sBx()
 			case OP_TFORCALL:
 				cb := ra + 3
-				L.stack[cb+2] = L.stack[ra+2]
-				L.stack[cb+1] = L.stack[ra+1]
-				L.stack[cb] = L.stack[ra]
+				*stkAt(stkPtr, cb+2) = *stkAt(stkPtr, ra+2)
+				*stkAt(stkPtr, cb+1) = *stkAt(stkPtr, ra+1)
+				*stkAt(stkPtr, cb) = *raPtr
 				L.top = cb + 3
 				ci.savedpc = pc
-				luaD_call(L, cb, i.C)
+				luaD_call(L, cb, i.C())
 				base = ci.base
+				stkPtr = unsafe.SliceData(L.stack)
 				L.top = ci.top
 				i = code[pc]
 				pc++
-				ra = base + i.A
+				ra = base + i.A()
+				raPtr = stkAt(stkPtr, ra)
 				fallthrough
 			case OP_TFORLOOP:
-				if !ttisnil(&L.stack[ra+1]) {
-					L.stack[ra] = L.stack[ra+1]
-					pc += sBx(i.B)
+				r1 := stkAt(stkPtr, ra+1)
+				if !ttisnil(r1) {
+					*raPtr = *r1
+					pc += i.sBx()
+					if L.interrupted.Load() {
+						L.interrupted.Store(false)
+						ci.savedpc = pc
+						L.SetInterruptHook()
+						trap = true
+					}
 				}
 			case OP_SETLIST:
-				n := i.B
-				c := i.C
+				n := i.B()
+				c := i.C()
 				if n == 0 {
 					n = L.top - ra - 1
 				}
 				if c == 0 {
-					c = code[pc].A
+					c = code[pc].Ax()
 					pc++
-					ci.savedpc = pc
 				}
-				h := hvalue(&L.stack[ra])
+				ci.savedpc = pc
+				h := hvalue(raPtr)
 				last := ((c - 1) * LFIELDS_PER_FLUSH) + n
 				if uint32(last) > h.sizearray {
 					luaH_resizearray(L, h, uint32(last))
 				}
 				for ; n > 0; n-- {
-					val := &L.stack[ra+n]
+					val := stkAt(stkPtr, ra+n)
 					luaH_setint(L, h, int64(last), val)
 					last--
 				}
 				L.top = ci.top
 			case OP_CLOSURE:
-				p := cl.p.p[i.B]
+				p := cl.p.p[i.Bx()]
 				if ncl := getcached(p, cl.upvals, L, base); ncl != nil {
-					setclLvalue(&L.stack[ra], ncl)
+					setclLvalue(raPtr, ncl)
 				} else {
 					pushclosure(L, p, cl.upvals, base, ra)
 				}
 				ci.savedpc = pc
 				if L.gcAfterAlloc() {
+					stkPtr = unsafe.SliceData(L.stack)
 					continue
 				}
 			case OP_VARARG:
-				b := i.B - 1
+				b := i.B() - 1
 				n := (base - ci.funcIdx) - int(cl.p.numparams) - 1
 				if n < 0 {
 					n = 0
@@ -928,22 +1220,25 @@ func luaV_execute(L *State, ci *CallInfo) {
 					if ra > L.top {
 						L.top = ra
 					}
+					ci.savedpc = pc
 					L.checkStack(n)
 					base = ci.base
-					ra = base + i.A
+					stkPtr = unsafe.SliceData(L.stack)
+					ra = base + i.A()
 					L.top = ra + n
 				}
 				j := 0
 				for ; j < b && j < n; j++ {
-					L.stack[ra+j] = L.stack[base-n+j]
+					*stkAt(stkPtr, ra+j) = *stkAt(stkPtr, base-n+j)
 				}
 				for ; j < b; j++ {
-					setnilvalue(&L.stack[ra+j])
+					setnilvalue(stkAt(stkPtr, ra+j))
 				}
 			case OP_EXTRAARG:
 				// should not happen
 			default:
-				luaG_runerror(L, "unknown opcode %d", i.Op)
+				ci.savedpc = pc
+				luaG_runerror(L, "unknown opcode %d", i.Op())
 			}
 			// The next fetch (or traceexec) saves pc before any observable work.
 			// Reentry/yield paths above save it explicitly before leaving the loop.
@@ -1469,9 +1764,9 @@ func luaG_traceexec(L *State, ci *CallInfo, pc int) bool {
 	/* 5.3.4 has no IT column; open ops use top when B==0 (lopcodes.h notes). */
 	prev := p.code[pc-1]
 	usesTop := false
-	switch prev.Op {
+	switch prev.Op() {
 	case OP_CALL, OP_TAILCALL, OP_RETURN, OP_SETLIST, OP_VARARG:
-		usesTop = prev.B == 0
+		usesTop = prev.B() == 0
 	}
 	if !usesTop { /* top not being used? */
 		L.top = ci.top /* correct top */

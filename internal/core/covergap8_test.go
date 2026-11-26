@@ -297,14 +297,14 @@ func TestFindsetregJMPAndKname(t *testing.T) {
 	// JMP forward that updates jmptarget + LOADNIL/TFORCALL/CALL arms
 	p := &Proto{
 		code: []Instruction{
-			{Op: OP_JMP, A: 0, B: encodeSBx(3)}, // jump forward
-			{Op: OP_MOVE, A: 1, B: 0},
-			{Op: OP_MOVE, A: 1, B: 0},
-			{Op: OP_LOADNIL, A: 0, B: 3},
-			{Op: OP_TFORCALL, A: 0, C: 2},
-			{Op: OP_CALL, A: 0, B: 1, C: 1},
-			{Op: OP_TAILCALL, A: 0, B: 1, C: 0},
-			{Op: OP_MOVE, A: 2, B: 1},
+			newABx(OP_JMP, 0, encodeSBx(3)),
+			newABC(OP_MOVE, 1, 0, 0),
+			newABC(OP_MOVE, 1, 0, 0),
+			newABC(OP_LOADNIL, 0, 3, 0),
+			newABC(OP_TFORCALL, 0, 0, 2),
+			newABC(OP_CALL, 0, 1, 1),
+			newABC(OP_TAILCALL, 0, 1, 0),
+			newABC(OP_MOVE, 2, 1, 0),
 		},
 		k: []Value{},
 	}

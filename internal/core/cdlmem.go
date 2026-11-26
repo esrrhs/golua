@@ -544,6 +544,23 @@ func (b *cstateBlock) release() {
 		if b.base != nil {
 			base := b.base
 			b.base = nil
+			cp := (*C.lua_State)(unsafe.Pointer(uintptr(base) + luaExtraSpace))
+			if nops := int(cp.op_len); nops > 0 {
+				ops := unsafe.Slice(&cp.tape[0], nops)
+				for i := range ops {
+					if ops[i].op == C.CDL_OP_PUSHLNGSTR && ops[i].p != nil {
+						cgoFree(ops[i].p)
+						ops[i].p = nil
+					}
+				}
+				cp.op_len = 0
+			}
+			if cp.str_arena != nil {
+				ar := unsafe.Pointer(cp.str_arena)
+				cp.str_arena = nil
+				cp.str_cap = 0
+				cgoFree(ar)
+			}
 			cgoFree(base)
 		}
 		cstateLive.Add(-1)

@@ -163,171 +163,171 @@ func ensureProtoLiveness(p *Proto) {
 		ins := p.code[k]
 		u := &uses[k]
 		d := &defs[k]
-		switch ins.Op {
+		switch ins.Op() {
 		case OP_MOVE, OP_UNM, OP_BNOT, OP_NOT, OP_LEN:
-			setRegBit(d, ins.A)
-			setRegBit(u, ins.B)
+			setRegBit(d, ins.A())
+			setRegBit(u, ins.B())
 			addSucc(k, k+1)
 		case OP_LOADK, OP_GETUPVAL, OP_NEWTABLE, OP_CLOSURE:
-			setRegBit(d, ins.A)
+			setRegBit(d, ins.A())
 			addSucc(k, k+1)
 		case OP_LOADKX:
-			setRegBit(d, ins.A)
+			setRegBit(d, ins.A())
 			addSucc(k, k+2)
 		case OP_LOADBOOL:
-			setRegBit(d, ins.A)
-			if ins.C != 0 {
+			setRegBit(d, ins.A())
+			if ins.C() != 0 {
 				addSucc(k, k+2)
 			} else {
 				addSucc(k, k+1)
 			}
 		case OP_LOADNIL:
-			setRegRange(d, ins.A, ins.A+ins.B+1)
+			setRegRange(d, ins.A(), ins.A()+ins.B()+1)
 			addSucc(k, k+1)
 		case OP_GETTABUP:
-			setRegBit(d, ins.A)
-			if !ISK(ins.C) {
-				setRegBit(u, ins.C)
+			setRegBit(d, ins.A())
+			if !ISK(ins.C()) {
+				setRegBit(u, ins.C())
 			}
 			addSucc(k, k+1)
 		case OP_GETTABLE:
-			setRegBit(d, ins.A)
-			setRegBit(u, ins.B)
-			if !ISK(ins.C) {
-				setRegBit(u, ins.C)
+			setRegBit(d, ins.A())
+			setRegBit(u, ins.B())
+			if !ISK(ins.C()) {
+				setRegBit(u, ins.C())
 			}
 			addSucc(k, k+1)
 		case OP_SETTABUP:
-			if !ISK(ins.B) {
-				setRegBit(u, ins.B)
+			if !ISK(ins.B()) {
+				setRegBit(u, ins.B())
 			}
-			if !ISK(ins.C) {
-				setRegBit(u, ins.C)
+			if !ISK(ins.C()) {
+				setRegBit(u, ins.C())
 			}
 			addSucc(k, k+1)
 		case OP_SETUPVAL:
-			setRegBit(u, ins.A)
+			setRegBit(u, ins.A())
 			addSucc(k, k+1)
 		case OP_SETTABLE:
-			setRegBit(u, ins.A)
-			if !ISK(ins.B) {
-				setRegBit(u, ins.B)
+			setRegBit(u, ins.A())
+			if !ISK(ins.B()) {
+				setRegBit(u, ins.B())
 			}
-			if !ISK(ins.C) {
-				setRegBit(u, ins.C)
+			if !ISK(ins.C()) {
+				setRegBit(u, ins.C())
 			}
 			addSucc(k, k+1)
 		case OP_SELF:
-			setRegBit(d, ins.A)
-			setRegBit(d, ins.A+1)
-			setRegBit(u, ins.B)
-			if !ISK(ins.C) {
-				setRegBit(u, ins.C)
+			setRegBit(d, ins.A())
+			setRegBit(d, ins.A()+1)
+			setRegBit(u, ins.B())
+			if !ISK(ins.C()) {
+				setRegBit(u, ins.C())
 			}
 			addSucc(k, k+1)
 		case OP_ADD, OP_SUB, OP_MUL, OP_MOD, OP_POW, OP_DIV, OP_IDIV,
 			OP_BAND, OP_BOR, OP_BXOR, OP_SHL, OP_SHR:
-			setRegBit(d, ins.A)
-			if !ISK(ins.B) {
-				setRegBit(u, ins.B)
+			setRegBit(d, ins.A())
+			if !ISK(ins.B()) {
+				setRegBit(u, ins.B())
 			}
-			if !ISK(ins.C) {
-				setRegBit(u, ins.C)
+			if !ISK(ins.C()) {
+				setRegBit(u, ins.C())
 			}
 			addSucc(k, k+1)
 		case OP_CONCAT:
-			setRegBit(d, ins.A)
-			setRegRange(u, ins.B, ins.C+1)
+			setRegBit(d, ins.A())
+			setRegRange(u, ins.B(), ins.C()+1)
 			addSucc(k, k+1)
 		case OP_JMP:
-			addSucc(k, k+1+sBx(ins.B))
+			addSucc(k, k+1+ins.sBx())
 		case OP_EQ, OP_LT, OP_LE:
-			if !ISK(ins.B) {
-				setRegBit(u, ins.B)
+			if !ISK(ins.B()) {
+				setRegBit(u, ins.B())
 			}
-			if !ISK(ins.C) {
-				setRegBit(u, ins.C)
+			if !ISK(ins.C()) {
+				setRegBit(u, ins.C())
 			}
 			addSucc(k, k+2)
-			if k+1 < n && p.code[k+1].Op == OP_JMP {
-				addSucc(k, k+2+sBx(p.code[k+1].B))
+			if k+1 < n && p.code[k+1].Op() == OP_JMP {
+				addSucc(k, k+2+p.code[k+1].sBx())
 			} else {
 				addSucc(k, k+1)
 			}
 		case OP_TEST:
-			setRegBit(u, ins.A)
+			setRegBit(u, ins.A())
 			addSucc(k, k+2)
-			if k+1 < n && p.code[k+1].Op == OP_JMP {
-				addSucc(k, k+2+sBx(p.code[k+1].B))
+			if k+1 < n && p.code[k+1].Op() == OP_JMP {
+				addSucc(k, k+2+p.code[k+1].sBx())
 			} else {
 				addSucc(k, k+1)
 			}
 		case OP_TESTSET:
-			setRegBit(u, ins.B)
+			setRegBit(u, ins.B())
 			addSucc(k, k+2)
-			if k+1 < n && p.code[k+1].Op == OP_JMP {
-				addSucc(k, k+2+sBx(p.code[k+1].B))
+			if k+1 < n && p.code[k+1].Op() == OP_JMP {
+				addSucc(k, k+2+p.code[k+1].sBx())
 			} else {
 				addSucc(k, k+1)
 			}
 		case OP_CALL:
-			if ins.C == 0 {
-				setRegRange(d, ins.A, maxReg)
+			if ins.C() == 0 {
+				setRegRange(d, ins.A(), maxReg)
 			} else {
-				setRegRange(d, ins.A, ins.A+ins.C-1)
+				setRegRange(d, ins.A(), ins.A()+ins.C()-1)
 			}
-			if ins.B == 0 {
-				setRegRange(u, ins.A, maxReg)
+			if ins.B() == 0 {
+				setRegRange(u, ins.A(), maxReg)
 			} else {
-				setRegRange(u, ins.A, ins.A+ins.B)
+				setRegRange(u, ins.A(), ins.A()+ins.B())
 			}
 			addSucc(k, k+1)
 		case OP_TAILCALL:
-			setRegRange(d, ins.A, maxReg)
-			if ins.B == 0 {
-				setRegRange(u, ins.A, maxReg)
+			setRegRange(d, ins.A(), maxReg)
+			if ins.B() == 0 {
+				setRegRange(u, ins.A(), maxReg)
 			} else {
-				setRegRange(u, ins.A, ins.A+ins.B)
+				setRegRange(u, ins.A(), ins.A()+ins.B())
 			}
 			addSucc(k, k+1) /* C tailcall falls through to OP_RETURN */
 		case OP_RETURN:
-			if ins.B == 0 {
-				setRegRange(u, ins.A, maxReg)
-			} else if ins.B > 1 {
-				setRegRange(u, ins.A, ins.A+ins.B-1)
+			if ins.B() == 0 {
+				setRegRange(u, ins.A(), maxReg)
+			} else if ins.B() > 1 {
+				setRegRange(u, ins.A(), ins.A()+ins.B()-1)
 			}
 		case OP_FORLOOP:
-			setRegRange(u, ins.A, ins.A+3)
+			setRegRange(u, ins.A(), ins.A()+3)
 			addSucc(k, k+1)
-			addSucc(k, k+1+sBx(ins.B))
+			addSucc(k, k+1+ins.sBx())
 		case OP_FORPREP:
-			setRegRange(u, ins.A, ins.A+3)
-			addSucc(k, k+1+sBx(ins.B))
+			setRegRange(u, ins.A(), ins.A()+3)
+			addSucc(k, k+1+ins.sBx())
 		case OP_TFORCALL:
-			setRegRange(d, ins.A+3, ins.A+3+ins.C)
-			setRegRange(u, ins.A, ins.A+3)
+			setRegRange(d, ins.A()+3, ins.A()+3+ins.C())
+			setRegRange(u, ins.A(), ins.A()+3)
 			addSucc(k, k+1)
 		case OP_TFORLOOP:
-			setRegBit(u, ins.A+1)
+			setRegBit(u, ins.A()+1)
 			addSucc(k, k+1)
-			addSucc(k, k+1+sBx(ins.B))
+			addSucc(k, k+1+ins.sBx())
 		case OP_SETLIST:
-			setRegBit(u, ins.A)
-			if ins.B == 0 {
-				setRegRange(u, ins.A+1, maxReg)
+			setRegBit(u, ins.A())
+			if ins.B() == 0 {
+				setRegRange(u, ins.A()+1, maxReg)
 			} else {
-				setRegRange(u, ins.A+1, ins.A+ins.B+1)
+				setRegRange(u, ins.A()+1, ins.A()+ins.B()+1)
 			}
-			if ins.C == 0 {
+			if ins.C() == 0 {
 				addSucc(k, k+2)
 			} else {
 				addSucc(k, k+1)
 			}
 		case OP_VARARG:
-			if ins.B == 0 {
-				setRegRange(d, ins.A, maxReg)
+			if ins.B() == 0 {
+				setRegRange(d, ins.A(), maxReg)
 			} else {
-				setRegRange(d, ins.A, ins.A+ins.B-1)
+				setRegRange(d, ins.A(), ins.A()+ins.B()-1)
 			}
 			addSucc(k, k+1)
 		default:
@@ -405,17 +405,17 @@ func (th *State) gcClearThreadStack() {
 			used = base + int(cl.p.maxstacksize)
 		}
 		ensureProtoLiveness(cl.p)
-		op := cl.p.code[pc].Op
+		op := cl.p.code[pc].Op()
 		var mask [4]uint64
 		if curCallee == nil || op == OP_CALL {
 			mask = cl.p.liveOut[pc]
 			if curCallee == nil && testAMode(op) {
-				setRegBit(&mask, cl.p.code[pc].A)
+				setRegBit(&mask, cl.p.code[pc].A())
 			}
 		} else {
 			mask = cl.p.liveIn[pc]
 			if testAMode(op) {
-				setRegBit(&mask, cl.p.code[pc].A)
+				setRegBit(&mask, cl.p.code[pc].A())
 			}
 		}
 		/* Protect any open upvalue slot on this thread. */

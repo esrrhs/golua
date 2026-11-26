@@ -7,10 +7,12 @@ package core
 /*
 #include <stdlib.h>
 #include <string.h>
+#include "cdlbridge.h"
 */
 import "C"
 
 import (
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -274,4 +276,532 @@ func cdlPushCClosurePtr(L *State, f GoFunc, cptr unsafe.Pointer, nup int) {
 	}
 	setclCvalue(&L.stack[L.top], cl)
 	L.top++
+}
+
+// ---------------------------------------------------------------------
+// C-side virtual stack & batched write-ops tape sync/flush
+// ---------------------------------------------------------------------
+
+func cdlStrHash(b []byte) uint32 {
+	h := uint32(len(b)) ^ 0x811c9dc5
+	for i := 0; i < len(b); i++ {
+		h ^= uint32(b[i])
+		h *= 0x01000193
+	}
+	return h
+}
+
+func cdlCacheShortStr(L *State, p *C.lua_State, ts *TString) {
+	if L.cBridge == nil || p == nil || ts == nil || len(ts.val) > LUAI_MAXSHORTLEN {
+		return
+	}
+	b := unsafe.Slice(unsafe.StringData(ts.val), len(ts.val))
+	h := cdlStrHash(b)
+	slot := int(h & (cdlStrCacheSize - 1))
+	cstr := (*C.char)(tsCStr(ts))
+	L.cBridge.strObjs[slot] = ts
+	ce := &p.str_cache[slot]
+	ce.cstr = cstr
+	ce.len = C.size_t(len(ts.val))
+	ce.hash = C.uint(h)
+	ce.valid = 1
+}
+
+func cdlCacheGlobal(L *State, p *C.lua_State, ts *TString, v *Value) {
+	if L.cBridge == nil || p == nil || ts == nil || len(ts.val) > LUAI_MAXSHORTLEN {
+		return
+	}
+	cnt := L.cBridge.glbCount
+	for g := 0; g < cnt; g++ {
+		if L.cBridge.glbKeys[g] == ts || (L.cBridge.glbKeys[g] != nil && L.cBridge.glbKeys[g].val == ts.val) {
+			L.cBridge.glbKeys[g] = ts
+			L.cBridge.glbVals[g] = *v
+			cdlFillSlot(v, &p.glb_cache[g].slot)
+			p.glb_cache[g].valid = 1
+			return
+		}
+	}
+	var idx int
+	if cnt < cdlGlbCacheSize {
+		idx = cnt
+		L.cBridge.glbCount = cnt + 1
+	} else {
+		idx = L.cBridge.glbNext & (cdlGlbCacheSize - 1)
+		L.cBridge.glbNext++
+	}
+	L.cBridge.glbKeys[idx] = ts
+	L.cBridge.glbVals[idx] = *v
+	p.glb_cache[idx].name = (*C.char)(tsCStr(ts))
+	p.glb_cache[idx].len = C.size_t(len(ts.val))
+	cdlFillSlot(v, &p.glb_cache[idx].slot)
+	p.glb_cache[idx].valid = 1
+}
+
+func cdlFillSlot(v *Value, cs *C.cdl_Slot) {
+	tt := v.tt
+	cs.tt = C.uchar(tt)
+	cs.i = C.longlong(v.i)
+	if tt == LUA_VNUMINT || tt == LUA_VNUMFLT || tt == LUA_VNIL || tt == LUA_TBOOLEAN {
+		cs.flags = 0
+		return
+	}
+	cs.ptr = nil
+	cs.slen = 0
+	cs.flags = 0
+	switch ttypetag(v) {
+	case LUA_VSHRSTR, LUA_VLNGSTR:
+		ts := tsvalue(v)
+		cs.slen = C.size_t(len(ts.val))
+		cp := atomic.LoadPointer(&ts.cstr)
+		if cp == nil {
+			cp = tsCStr(ts)
+		}
+		cs.ptr = cp
+		cs.flags = C.CDL_SLOT_HAS_PTR
+	case LUA_VLIGHTUSERDATA:
+		cs.ptr = pvalue(v)
+		cs.flags = C.CDL_SLOT_HAS_PTR
+	case LUA_VUSERDATA:
+		u := uvalue(v)
+		cs.slen = C.size_t(u.len)
+		if p2, ok := u.val.(unsafe.Pointer); ok {
+			cs.ptr = p2
+			cs.flags = C.CDL_SLOT_HAS_PTR
+		} else if u.cblock != nil {
+			cs.ptr = u.cblock
+			cs.flags = C.CDL_SLOT_HAS_PTR
+		}
+		if u.metatable == nil {
+			cs.flags |= C.CDL_SLOT_NO_MT
+		}
+	case LUA_VTABLE:
+		t := hvalue(v)
+		cs.i = C.longlong(uintptr(unsafe.Pointer(t)))
+		if t.metatable == nil {
+			cs.flags = C.CDL_SLOT_NO_MT
+		}
+	}
+}
+
+func cdlClearSnaps(L *State, p *C.lua_State) {
+	if p != nil {
+		p.snap_count = 0
+		p.iter_depth = 0
+	}
+	if L.cBridge != nil && L.cBridge.snapCount > 0 {
+		L.cBridge.clearSnaps()
+	}
+}
+
+func cdlSnapshotTable(L *State, p *C.lua_State, t *Table) int {
+	cb := L.cBridge
+	if cb == nil || p == nil || t == nil || t.syncWeakMode() != 0 {
+		return -1
+	}
+	if p.snap_count == 0 && cb.snapCount > 0 {
+		cb.clearSnaps()
+	}
+	tid := C.longlong(uintptr(unsafe.Pointer(t)))
+	for s := 0; s < cb.snapCount; s++ {
+		if p.snaps[s].tbl_id == tid {
+			return s
+		}
+	}
+	if cb.snapCount >= cdlSnapSlots {
+		return -1
+	}
+	asize := int(t.sizearray)
+	hsize := allocsizenode(t)
+	if asize+hsize > 32 {
+		return -1
+	}
+	s := cb.snapCount
+	sn := &p.snaps[s]
+	cnt := 0
+	dense := 0
+	stillDense := true
+	for i := 0; i < asize; i++ {
+		v := &t.array[i]
+		if !ttisnil(v) {
+			if cnt >= cdlSnapEntries {
+				return -1
+			}
+			var kv Value
+			setivalue(&kv, int64(i)+1)
+			cb.snapKeys[s][cnt] = kv
+			cb.snapVals[s][cnt] = *v
+			sn.keys[cnt].tt = C.CDL_VNUMINT
+			sn.keys[cnt].i = C.longlong(i + 1)
+			sn.keys[cnt].flags = 0
+			cdlFillSlot(v, &sn.vals[cnt])
+			cnt++
+			if stillDense {
+				dense++
+			}
+		} else {
+			stillDense = false
+		}
+	}
+	for j := 0; j < hsize; j++ {
+		nd := &t.nodes[j]
+		if !ttisnil(&nd.val) {
+			var nk Value
+			getnodekey(&nk, nd)
+			if ttisnil(&nk) || ttisdeadkey(&nk) {
+				continue
+			}
+			if cnt >= cdlSnapEntries {
+				return -1
+			}
+			cb.snapKeys[s][cnt] = nk
+			cb.snapVals[s][cnt] = nd.val
+			cdlFillSlot(&nk, &sn.keys[cnt])
+			cdlFillSlot(&nd.val, &sn.vals[cnt])
+			if nk.tt == shrstrKeytt {
+				cdlCacheShortStr(L, p, tsvalue(&nk))
+			}
+			cnt++
+		}
+	}
+	cb.snapTbls[s] = t
+	cb.snapCount = s + 1
+	p.snap_count = C.int(s + 1)
+	sn.tbl_id = tid
+	sn.count = C.int(cnt)
+	sn.dense_prefix = C.int(dense)
+	if t.metatable == nil {
+		sn.no_mt = 1
+	} else {
+		sn.no_mt = 0
+	}
+	return s
+}
+
+func cdlSyncOut(L *State, p *C.lua_State) {
+	cdlClearSnaps(L, p)
+	cdlSyncOutKeepSnaps(L, p)
+	if p != nil && p.synced == 1 && p.top == 1 {
+		v := &L.stack[L.ci.funcIdx+1]
+		if v.tt == ctb(LUA_VTABLE) {
+			cdlSnapshotTable(L, p, hvalue(v))
+		}
+	}
+}
+
+// cdlSyncOutKeepSnaps mirrors L's current C-frame stack, upvalues, and cached
+// globals into C-visible p.slots while preserving valid table snapshots.
+func cdlSyncOutKeepSnaps(L *State, p *C.lua_State) {
+	if p == nil || p.active == 0 {
+		return
+	}
+	p.op_len = 0
+	p.str_used = 0
+	funcIdx := L.ci.funcIdx
+	base := funcIdx + 1
+	n := L.top - base
+	if n < 0 || n > C.CDL_VSTACK_MAX {
+		p.synced = 0
+		return
+	}
+	p.top = C.int(n)
+	if n == 1 {
+		v := &L.stack[base]
+		tt := v.tt
+		if tt == LUA_VNUMINT || tt == LUA_VNUMFLT || tt == LUA_VNIL || tt == LUA_TBOOLEAN {
+			p.slots[0].tt = C.uchar(tt)
+			p.slots[0].i = C.longlong(v.i)
+			p.slots[0].flags = 0
+		} else {
+			cdlFillSlot(v, &p.slots[0])
+		}
+	} else if n > 1 {
+		slots := unsafe.Slice(&p.slots[0], n)
+		for k := 0; k < n; k++ {
+			cdlFillSlot(&L.stack[base+k], &slots[k])
+		}
+	}
+	fv := &L.stack[funcIdx]
+	if fv.tt == ctb(LUA_VCCL) {
+		cl := clCvalue(fv)
+		nup := cl.nupvalues
+		if nup > C.CDL_UPVAL_MAX {
+			nup = C.CDL_UPVAL_MAX
+		}
+		p.nupvals = C.int(nup)
+		for k := 0; k < nup; k++ {
+			cdlFillSlot(&cl.upvalue[k], &p.upvals[k])
+		}
+	} else {
+		p.nupvals = 0
+	}
+	if cb := L.cBridge; cb != nil {
+		reg := hvalue(&L.g.registry)
+		var gt *Table
+		if reg.sizearray >= LUA_RIDX_GLOBALS {
+			gs := &reg.array[LUA_RIDX_GLOBALS-1]
+			if gs.tt == ctb(LUA_VTABLE) {
+				gt = hvalue(gs)
+			}
+		} else {
+			gtSlot := slotVal(luaH_getint(reg, LUA_RIDX_GLOBALS))
+			if ttistable(&gtSlot) {
+				gt = hvalue(&gtSlot)
+			}
+		}
+		if gt != nil && gt.metatable == nil {
+			p.globals_nomt = 1
+			cnt := cb.glbCount
+			for g := 0; g < cnt; g++ {
+				key := cb.glbKeys[g]
+				val := *luaH_getshortstr(gt, key)
+				prev := &cb.glbVals[g]
+				if val.tt != prev.tt || val.i != prev.i || val.p != prev.p {
+					*prev = val
+					cdlFillSlot(&val, &p.glb_cache[g].slot)
+				}
+				p.glb_cache[g].valid = 1
+			}
+		} else {
+			p.globals_nomt = 0
+			cnt := cb.glbCount
+			for g := 0; g < cnt; g++ {
+				p.glb_cache[g].valid = 0
+			}
+		}
+	}
+	p.synced = 1
+}
+
+func cdlInternArenaStr(L *State, p *C.lua_State, off, length int) *TString {
+	if length == 0 || p.str_arena == nil {
+		ts := luaS_newlstr(L, "")
+		cdlCacheShortStr(L, p, ts)
+		return ts
+	}
+	b := unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(p.str_arena), off)), length)
+	ts := luaS_newlstrBytes(L, b)
+	if length <= LUAI_MAXSHORTLEN {
+		cdlCacheShortStr(L, p, ts)
+	}
+	return ts
+}
+
+func cdlSetFieldNoMT(L *State, t *Table, ts *TString, val *Value) {
+	if ts.tt == LUA_VSHRSTR {
+		luaH_setShortStrNoMT(L, t, ts, val)
+		return
+	}
+	slot := luaH_getstr(L, t, ts)
+	if slot != &luaO_nilobject {
+		*slot = *val
+		return
+	}
+	var kv Value
+	setsvalue(&kv, ts)
+	*luaH_newkey(L, t, &kv) = *val
+	invalidateTMcache(t)
+}
+
+func cdlDecodePurePush(L *State, op *C.cdl_Op, dst *Value) bool {
+	switch op.op {
+	case C.CDL_OP_PUSHINT:
+		dst.i = int64(op.i)
+		dst.tt = LUA_VNUMINT
+		dst.p = nil
+		return true
+	case C.CDL_OP_PUSHNUM:
+		dst.i = int64(op.i)
+		dst.tt = LUA_VNUMFLT
+		dst.p = nil
+		return true
+	case C.CDL_OP_PUSHBOOL:
+		if op.a != 0 {
+			dst.i = 1
+		} else {
+			dst.i = 0
+		}
+		dst.tt = LUA_TBOOLEAN
+		dst.p = nil
+		return true
+	case C.CDL_OP_PUSHNIL:
+		dst.i = 0
+		dst.tt = LUA_TNIL
+		dst.p = nil
+		return true
+	case C.CDL_OP_PUSHLIGHTUD:
+		dst.p = op.p
+		dst.tt = LUA_VLIGHTUSERDATA
+		dst.i = 0
+		return true
+	case C.CDL_OP_PUSHCACHEDSTR:
+		ts := L.cBridge.strObjs[int(op.a)&(cdlStrCacheSize-1)]
+		setsvalue(dst, ts)
+		return true
+	}
+	return false
+}
+
+//go:noinline
+func cdlFlushTape(L *State, p *C.lua_State) {
+	nops := int(p.op_len)
+	if nops == 0 {
+		p.synced = 0
+		return
+	}
+	p.op_len = 0
+	p.synced = 0
+	ops := unsafe.Slice(&p.tape[0], nops)
+	for idx := 0; idx < nops; idx++ {
+		op := &ops[idx]
+		switch op.op {
+		case C.CDL_OP_SETTOP:
+			L.SetTop(int(op.a))
+		case C.CDL_OP_PUSHNIL:
+			L.checkStack(1)
+			setnilvalue(&L.stack[L.top])
+			L.top++
+		case C.CDL_OP_PUSHBOOL:
+			L.checkStack(1)
+			setbvalue(&L.stack[L.top], op.a != 0)
+			L.top++
+		case C.CDL_OP_PUSHINT:
+			L.checkStack(1)
+			setivalue(&L.stack[L.top], int64(op.i))
+			L.top++
+		case C.CDL_OP_PUSHNUM:
+			L.checkStack(1)
+			v := &L.stack[L.top]
+			v.i = int64(op.i)
+			v.tt = LUA_VNUMFLT
+			if v.p != nil {
+				v.p = nil
+			}
+			L.top++
+		case C.CDL_OP_PUSHLIGHTUD:
+			L.checkStack(1)
+			setpvalue(&L.stack[L.top], op.p)
+			L.top++
+		case C.CDL_OP_PUSHCACHEDSTR:
+			ts := L.cBridge.strObjs[int(op.a)&(cdlStrCacheSize-1)]
+			L.checkStack(1)
+			setsvalue(&L.stack[L.top], ts)
+			L.top++
+		case C.CDL_OP_PUSHSNAPKEY:
+			L.checkStack(1)
+			L.stack[L.top] = L.cBridge.snapKeys[int(op.a)&(cdlSnapSlots-1)][int(op.i)&(cdlSnapEntries-1)]
+			L.top++
+		case C.CDL_OP_PUSHSNAPVAL:
+			L.checkStack(1)
+			L.stack[L.top] = L.cBridge.snapVals[int(op.a)&(cdlSnapSlots-1)][int(op.i)&(cdlSnapEntries-1)]
+			L.top++
+		case C.CDL_OP_PUSHLNGSTR:
+			blk := op.p
+			op.p = nil
+			slen := int(op.len)
+			ts := luaS_createlngstrobj(L, string(unsafe.Slice((*byte)(blk), slen)))
+			atomic.StorePointer(&ts.cstr, blk)
+			runtime.SetFinalizer(ts, freeTStringC)
+			L.checkStack(1)
+			setsvalue(&L.stack[L.top], ts)
+			L.top++
+		case C.CDL_OP_PUSHVALUE:
+			L.PushValue(int(op.a))
+		case C.CDL_OP_CREATETABLE:
+			L.CreateTable(int(op.a), int(op.i))
+			t := hvalue(&L.stack[L.top-1])
+			tblAbsIdx := L.top - L.ci.funcIdx
+			for idx+2 < nops {
+				op2 := &ops[idx+2]
+				if int(op2.a) == tblAbsIdx {
+					var fv Value
+					if op2.op == C.CDL_OP_SETFIELD_CACHED && cdlDecodePurePush(L, &ops[idx+1], &fv) {
+						ts := L.cBridge.strObjs[int(op2.i)&(cdlStrCacheSize-1)]
+						luaH_setShortStrNoMT(L, t, ts, &fv)
+						idx += 2
+						continue
+					}
+					if (op2.op == C.CDL_OP_RAWSETI || op2.op == C.CDL_OP_SETI) && cdlDecodePurePush(L, &ops[idx+1], &fv) {
+						n := int64(op2.i)
+						if uint64(n)-1 < uint64(t.sizearray) {
+							t.array[n-1] = fv
+						} else {
+							luaH_setint(L, t, n, &fv)
+						}
+						idx += 2
+						continue
+					}
+				}
+				if idx+3 < nops && ops[idx+1].op == C.CDL_OP_PUSHCACHEDSTR &&
+					ops[idx+3].op == C.CDL_OP_RAWSET && int(ops[idx+3].a) == tblAbsIdx {
+					var fv Value
+					if cdlDecodePurePush(L, &ops[idx+2], &fv) {
+						ts := L.cBridge.strObjs[int(ops[idx+1].a)&(cdlStrCacheSize-1)]
+						luaH_setShortStrNoMT(L, t, ts, &fv)
+						idx += 3
+						continue
+					}
+				}
+				break
+			}
+		case C.CDL_OP_RAWSET:
+			L.RawSet(int(op.a))
+		case C.CDL_OP_RAWSETI:
+			tv := &L.stack[L.ci.funcIdx+int(op.a)]
+			t := hvalue(tv)
+			n := int64(op.i)
+			val := &L.stack[L.top-1]
+			if t.metatable == nil && uint64(n)-1 < uint64(t.sizearray) {
+				t.array[n-1] = *val
+			} else {
+				luaH_setint(L, t, n, val)
+			}
+			L.top--
+		case C.CDL_OP_SETFIELD_CACHED:
+			ts := L.cBridge.strObjs[int(op.i)&(cdlStrCacheSize-1)]
+			t := hvalue(&L.stack[L.ci.funcIdx+int(op.a)])
+			cdlSetFieldNoMT(L, t, ts, &L.stack[L.top-1])
+			L.top--
+		case C.CDL_OP_SETFIELD_ARENA:
+			ts := cdlInternArenaStr(L, p, int(op.i), int(op.len))
+			t := hvalue(&L.stack[L.ci.funcIdx+int(op.a)])
+			cdlSetFieldNoMT(L, t, ts, &L.stack[L.top-1])
+			L.top--
+		case C.CDL_OP_SETI:
+			L.SetI(int(op.a), int64(op.i))
+		case C.CDL_OP_SETGLOBAL_CACHED:
+			ts := L.cBridge.strObjs[int(op.i)&(cdlStrCacheSize-1)]
+			gt := L.rawGetRegistryGlobals()
+			cdlSetFieldNoMT(L, gt, ts, &L.stack[L.top-1])
+			L.top--
+		case C.CDL_OP_SETGLOBAL_ARENA:
+			ts := cdlInternArenaStr(L, p, int(op.i), int(op.len))
+			gt := L.rawGetRegistryGlobals()
+			cdlSetFieldNoMT(L, gt, ts, &L.stack[L.top-1])
+			L.top--
+		case C.CDL_OP_GETGLOBAL_HIT:
+			L.checkStack(1)
+			L.stack[L.top] = L.cBridge.glbVals[int(op.a)&(cdlGlbCacheSize-1)]
+			L.top++
+		case C.CDL_OP_COPY:
+			L.Copy(int(op.a), int(op.i))
+		case C.CDL_OP_ROTATE:
+			L.Rotate(int(op.a), int(op.i))
+		case C.CDL_OP_CHECKSTACK:
+			L.CheckStack(int(op.a))
+		}
+	}
+	p.str_used = 0
+}
+
+func cdlInvalidateState(L *State) {
+	if L == nil {
+		return
+	}
+	if cp := (*C.lua_State)(atomic.LoadPointer(&L.cstate)); cp != nil {
+		if cp.op_len > 0 {
+			cdlFlushTape(L, cp)
+		} else {
+			cp.synced = 0
+		}
+	}
 }

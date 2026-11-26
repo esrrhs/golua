@@ -267,12 +267,30 @@ func iscollectable(v *Value) bool { return v.tt&BIT_ISCOLLECTABLE != 0 }
 // that no stale reference keeps an object alive.
 // ---------------------------------------------------------------------
 
-func setnilvalue(v *Value) { *v = Value{tt: LUA_TNIL} }
-func setempty(v *Value)    { setnilvalue(v) }      /* 5.3.4: empty == nil */
-func setabstkey(v *Value)  { *v = luaO_nilobject } /* rarely used; prefer &luaO_nilobject */
+func setnilvalue(v *Value) {
+	v.i = 0
+	v.tt = LUA_TNIL
+	if v.p != nil {
+		v.p = nil
+	}
+}
+func setempty(v *Value)   { setnilvalue(v) }      /* 5.3.4: empty == nil */
+func setabstkey(v *Value) { *v = luaO_nilobject } /* rarely used; prefer &luaO_nilobject */
 /* setbvalue: LUA_TBOOLEAN + b in i (lobject.h setbvalue). */
-func setbfvalue(v *Value) { *v = Value{tt: LUA_TBOOLEAN, i: 0} }
-func setbtvalue(v *Value) { *v = Value{tt: LUA_TBOOLEAN, i: 1} }
+func setbfvalue(v *Value) {
+	v.i = 0
+	v.tt = LUA_TBOOLEAN
+	if v.p != nil {
+		v.p = nil
+	}
+}
+func setbtvalue(v *Value) {
+	v.i = 1
+	v.tt = LUA_TBOOLEAN
+	if v.p != nil {
+		v.p = nil
+	}
+}
 func setbvalue(v *Value, b bool) {
 	if b {
 		setbtvalue(v)
@@ -280,27 +298,66 @@ func setbvalue(v *Value, b bool) {
 		setbfvalue(v)
 	}
 }
-func setivalue(v *Value, i int64)          { *v = Value{tt: LUA_VNUMINT, i: i} }
-func setfltvalue(v *Value, f float64)      { *v = Value{tt: LUA_VNUMFLT, i: int64(math.Float64bits(f))} }
-func chgfltvalue(v *Value, f float64)      { v.i = int64(math.Float64bits(f)) }
-func chgivalue(v *Value, i int64)          { v.i = i }
-func setpvalue(v *Value, p unsafe.Pointer) { *v = Value{tt: LUA_VLIGHTUSERDATA, p: p} }
-func setfvalue(v *Value, f GoFunc)         { *v = Value{tt: LUA_VLCF, p: funcptr(f)} }
+func setivalue(v *Value, i int64) {
+	v.i = i
+	v.tt = LUA_VNUMINT
+	if v.p != nil {
+		v.p = nil
+	}
+}
+func setfltvalue(v *Value, f float64) {
+	v.i = int64(math.Float64bits(f))
+	v.tt = LUA_VNUMFLT
+	if v.p != nil {
+		v.p = nil
+	}
+}
+func chgfltvalue(v *Value, f float64) { v.i = int64(math.Float64bits(f)) }
+func chgivalue(v *Value, i int64)     { v.i = i }
+func setpvalue(v *Value, p unsafe.Pointer) {
+	v.i = 0
+	v.tt = LUA_VLIGHTUSERDATA
+	if v.p != p {
+		v.p = p
+	}
+}
+func setfvalue(v *Value, f GoFunc) {
+	p := funcptr(f)
+	v.i = 0
+	v.tt = LUA_VLCF
+	if v.p != p {
+		v.p = p
+	}
+}
 
 // funcptr is the pointer a light C function is stored as: the closure
 // behind the Go func value.  It is what 'lua_topointer' answers for a
 // light C function, and two copies of the same func value share it.
 func funcptr(f GoFunc) unsafe.Pointer { return *(*unsafe.Pointer)(unsafe.Pointer(&f)) }
 
-func setsvalue(v *Value, ts *TString)    { *v = Value{tt: ctb(ts.tt), p: unsafe.Pointer(ts)} }
-func sethvalue(v *Value, t *Table)       { *v = Value{tt: ctb(LUA_VTABLE), p: unsafe.Pointer(t)} }
-func setuvalue(v *Value, u *Udata)       { *v = Value{tt: ctb(LUA_VUSERDATA), p: unsafe.Pointer(u)} }
-func setthvalue(v *Value, th *State)     { *v = Value{tt: ctb(LUA_VTHREAD), p: unsafe.Pointer(th)} }
-func setclLvalue(v *Value, cl *LClosure) { *v = Value{tt: ctb(LUA_VLCL), p: unsafe.Pointer(cl)} }
-func setclCvalue(v *Value, cl *CClosure) { *v = Value{tt: ctb(LUA_VCCL), p: unsafe.Pointer(cl)} }
+func setgcvalue(v *Value, tt uint8, p unsafe.Pointer) {
+	v.i = 0
+	v.tt = tt
+	if v.p != p {
+		v.p = p
+	}
+}
 
-func setobj(v1, v2 *Value)  { *v1 = *v2 }
-func setdeadvalue(v *Value) { *v = Value{tt: LUA_TDEADKEY} }
+func setsvalue(v *Value, ts *TString)    { setgcvalue(v, ctb(ts.tt), unsafe.Pointer(ts)) }
+func sethvalue(v *Value, t *Table)       { setgcvalue(v, ctb(LUA_VTABLE), unsafe.Pointer(t)) }
+func setuvalue(v *Value, u *Udata)       { setgcvalue(v, ctb(LUA_VUSERDATA), unsafe.Pointer(u)) }
+func setthvalue(v *Value, th *State)     { setgcvalue(v, ctb(LUA_VTHREAD), unsafe.Pointer(th)) }
+func setclLvalue(v *Value, cl *LClosure) { setgcvalue(v, ctb(LUA_VLCL), unsafe.Pointer(cl)) }
+func setclCvalue(v *Value, cl *CClosure) { setgcvalue(v, ctb(LUA_VCCL), unsafe.Pointer(cl)) }
+
+func setobj(v1, v2 *Value) { *v1 = *v2 }
+func setdeadvalue(v *Value) {
+	v.i = 0
+	v.tt = LUA_TDEADKEY
+	if v.p != nil {
+		v.p = nil
+	}
+}
 
 // ---------------------------------------------------------------------
 // TString (lobject.h)

@@ -127,11 +127,11 @@ func findsetreg(p *Proto, lastpc, reg int) int {
 	}
 	for pc := 0; pc < lastpc; pc++ {
 		i := p.code[pc]
-		op := i.Op
-		a := i.A
+		op := i.Op()
+		a := i.A()
 		switch op {
 		case OP_LOADNIL:
-			b := i.B
+			b := i.B()
 			if a <= reg && reg <= a+b { /* set registers from 'a' to 'a+b' */
 				setreg = filterpc(pc, jmptarget)
 			}
@@ -144,7 +144,7 @@ func findsetreg(p *Proto, lastpc, reg int) int {
 				setreg = filterpc(pc, jmptarget)
 			}
 		case OP_JMP:
-			b := sBx(i.B)
+			b := i.sBx()
 			dest := pc + 1 + b
 			/* jump is forward and do not skip 'lastpc'? */
 			if pc < dest && dest <= lastpc {
@@ -216,16 +216,16 @@ func getobjname(p *Proto, lastpc, reg int, name *string) string {
 	pc := findsetreg(p, lastpc, reg)
 	if pc != -1 { /* could find instruction? */
 		i := p.code[pc]
-		op := i.Op
+		op := i.Op()
 		switch op {
 		case OP_MOVE:
-			b := i.B /* move from 'b' to 'a' */
-			if b < i.A {
+			b := i.B() /* move from 'b' to 'a' */
+			if b < i.A() {
 				return getobjname(p, pc, b, name) /* get name for 'b' */
 			}
 		case OP_GETTABUP, OP_GETTABLE:
-			k := i.C /* key index */
-			t := i.B /* table index */
+			k := i.C() /* key index */
+			t := i.B() /* table index */
 			var vn string
 			if op == OP_GETTABLE { /* name of indexed variable */
 				vn = luaF_getlocalname(p, t+1, pc)
@@ -238,25 +238,22 @@ func getobjname(p *Proto, lastpc, reg int, name *string) string {
 			}
 			return "field"
 		case OP_GETUPVAL:
-			*name = upvalName(p, i.B)
+			*name = upvalName(p, i.B())
 			return "upvalue"
 		case OP_LOADK, OP_LOADKX:
-			/* C: Bx for LOADK; Ax of next EXTRAARG for LOADKX.
-			   Do not use kname() here — on non-string C leaves *name and
-			   returns NULL (kname helper would set "?"). */
-			b := i.B /* Bx in i.B (Instruction encoding) */
+			b := i.Bx()
 			if op == OP_LOADKX {
 				if pc+1 >= len(p.code) {
 					break
 				}
-				b = p.code[pc+1].A /* Ax of EXTRAARG */
+				b = p.code[pc+1].Ax() /* Ax of EXTRAARG */
 			}
 			if b >= 0 && b < len(p.k) && ttisstring(&p.k[b]) {
 				*name = tsvalue(&p.k[b]).val
 				return "constant"
 			}
 		case OP_SELF:
-			knameRK(p, pc, i.C, name)
+			knameRK(p, pc, i.C(), name)
 			return "method"
 		default:
 			/* go through to return NULL */
@@ -274,9 +271,9 @@ func funcNameFromCode(L *State, p *Proto, pc int, name *string) string {
 	}
 	i := p.code[pc] /* calling instruction */
 	var tm TMS
-	switch i.Op {
+	switch i.Op() {
 	case OP_CALL, OP_TAILCALL:
-		return getobjname(p, pc, i.A, name) /* get function name */
+		return getobjname(p, pc, i.A(), name) /* get function name */
 	case OP_TFORCALL: /* for iterator */
 		*name = "for iterator"
 		return "for iterator"
@@ -288,7 +285,7 @@ func funcNameFromCode(L *State, p *Proto, pc int, name *string) string {
 	case OP_ADD, OP_SUB, OP_MUL, OP_MOD, OP_POW, OP_DIV, OP_IDIV,
 		OP_BAND, OP_BOR, OP_BXOR, OP_SHL, OP_SHR:
 		/* ORDER OP / ORDER TM */
-		tm = TMS(int(i.Op) - OP_ADD + int(TM_ADD))
+		tm = TMS(int(i.Op()) - OP_ADD + int(TM_ADD))
 	case OP_UNM:
 		tm = TM_UNM
 	case OP_BNOT:

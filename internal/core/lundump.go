@@ -241,6 +241,61 @@ func (S *LoadState) loadFunction(f *Proto, psource *TString) {
 	S.loadUpvalues(f)
 	S.loadProtos(f)
 	S.loadDebug(f)
+	/* Ensure maxstacksize covers every register index encoded in f.code so
+	   bounds-check-free stack indexing in luaV_execute is memory-safe even
+	   on hand-crafted binary chunks. */
+	minStack := int(f.numparams)
+	for k := 0; k < len(f.code); k++ {
+		ins := f.code[k]
+		op := ins.Op()
+		if op >= NUM_OPCODES {
+			continue
+		}
+		if a := ins.A(); op != OP_EXTRAARG && op != OP_SETTABUP && op != OP_JMP && op != OP_EQ && op != OP_LT && op != OP_LE {
+			need := a + 1
+			switch op {
+			case OP_SELF:
+				need = a + 2
+			case OP_FORLOOP, OP_FORPREP:
+				need = a + 4
+			case OP_TFORCALL:
+				need = a + 3 + ins.C()
+			case OP_TFORLOOP:
+				need = a + 2
+			case OP_LOADNIL:
+				need = a + ins.B() + 1
+			}
+			if need > minStack {
+				minStack = need
+			}
+		}
+		if getOpMode(op) == iABC {
+			if getBMode(op) == OpArgR {
+				if b := ins.B(); b+1 > minStack {
+					minStack = b + 1
+				}
+			}
+			if getCMode(op) == OpArgR || (getCMode(op) == OpArgK && !ISK(ins.C())) {
+				if c := ins.C(); c+1 > minStack {
+					minStack = c + 1
+				}
+			}
+			if (getBMode(op) == OpArgK) && !ISK(ins.B()) {
+				if b := ins.B(); b+1 > minStack {
+					minStack = b + 1
+				}
+			}
+		}
+		if op == OP_LOADKX || (op == OP_SETLIST && ins.C() == 0) {
+			k++
+		}
+	}
+	if minStack > int(f.maxstacksize) {
+		if minStack > MAXREGS {
+			S.loadError("corrupted")
+		}
+		f.maxstacksize = byte(minStack)
+	}
 }
 
 func (S *LoadState) checkLiteral(s, msg string) {
@@ -358,55 +413,10 @@ const (
 
 func instrMask(size int) uint32 { return uint32(1)<<uint(size) - 1 }
 
-// packInstruction encodes Instruction as a 32-bit word (5.3 CREATE_*).
-// For iAsBx, B already holds the biased Bx (sbx + OFFSET_sBx).
-// Uses getOpMode from lopcodes.go (C luaP_opmodes & 3) — no duplicate table.
 func packInstruction(i Instruction) uint32 {
-	if i.Op < 0 || i.Op >= NUM_OPCODES {
-		return uint32(i.Op) << instrPosOp
-	}
-	var w uint32
-	switch getOpMode(i.Op) {
-	case iABC:
-		w = uint32(i.Op)<<instrPosOp |
-			uint32(i.A)<<instrPosA |
-			uint32(i.B)<<instrPosB |
-			uint32(i.C)<<instrPosC
-	case iABx, iAsBx:
-		w = uint32(i.Op)<<instrPosOp |
-			uint32(i.A)<<instrPosA |
-			uint32(i.B)<<instrPosBx
-	case iAx:
-		w = uint32(i.Op)<<instrPosOp |
-			uint32(i.A)<<instrPosAx
-	}
-	return w
+	return uint32(i)
 }
 
-// unpackInstruction decodes a 32-bit word (5.3 GET_OPCODE / GETARG_*).
 func unpackInstruction(w uint32) Instruction {
-	op := int(w>>instrPosOp) & int(instrMask(instrSizeOp))
-	if op < 0 || op >= NUM_OPCODES {
-		return Instruction{Op: op}
-	}
-	switch getOpMode(op) {
-	case iABC:
-		return Instruction{
-			Op: op,
-			A:  int(w>>instrPosA) & int(instrMask(instrSizeA)),
-			B:  int(w>>instrPosB) & int(instrMask(instrSizeB)),
-			C:  int(w>>instrPosC) & int(instrMask(instrSizeC)),
-		}
-	case iABx, iAsBx:
-		return Instruction{
-			Op: op,
-			A:  int(w>>instrPosA) & int(instrMask(instrSizeA)),
-			B:  int(w>>instrPosBx) & int(instrMask(instrSizeBx)),
-		}
-	default: /* iAx */
-		return Instruction{
-			Op: op,
-			A:  int(w>>instrPosAx) & int(instrMask(instrSizeAx)),
-		}
-	}
+	return Instruction(w)
 }

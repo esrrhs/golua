@@ -105,11 +105,11 @@ func TestDebugHelpersDirect(t *testing.T) {
 	_ = filterpc(5, 10)
 	_ = filterpc(15, 10)
 	p := &Proto{code: []Instruction{
-		{Op: OP_LOADNIL, A: 0, B: 2},
-		{Op: OP_JMP, A: 0, B: 2}, // sBx encoded in B - may not be valid; still exercises loop
-		{Op: OP_CALL, A: 0, B: 1, C: 1},
-		{Op: OP_TFORCALL, A: 0, C: 1},
-		{Op: OP_MOVE, A: 1, B: 0},
+		newABC(OP_LOADNIL, 0, 2, 0),
+		newABx(OP_JMP, 0, 2),
+		newABC(OP_CALL, 0, 1, 1),
+		newABC(OP_TFORCALL, 0, 0, 1),
+		newABC(OP_MOVE, 1, 0, 0),
 	}, k: []Value{}, lineinfo: []int32{1, 2}, upvalues: []Upvaldesc{{name: nil}}}
 	_ = findsetreg(p, 5, 1)
 	_ = findsetreg(p, -1, 0)

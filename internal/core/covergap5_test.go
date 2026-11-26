@@ -114,7 +114,7 @@ func TestLuacPrintHeaderVariants(t *testing.T) {
 	// listing of a string chunk (no @/= prefix) via LoadBytes path is harder
 	// through Luac; exercise printHeader via a crafted Proto if needed.
 	c := &luac{out: &out, err: &errb, progname: "luac"}
-	f := &Proto{source: &TString{val: "chunk"}, sizecode: 1, code: []Instruction{{}}}
+	f := &Proto{source: &TString{val: "chunk"}, sizecode: 1, code: []Instruction{0}}
 	c.printHeader(f)
 	f.source = &TString{val: "@file.lua"}
 	c.printHeader(f)

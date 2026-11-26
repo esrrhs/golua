@@ -288,11 +288,1015 @@ int luaL_error(lua_State *L, const char *fmt, ...) {
 
 int cdl_err_live_count(void) { return cdl_err_live; }
 
-/* The symbols lua_pcall and friends are //export-ed from Go. */
+/* =====================================================================
+** Fast C-side virtual stack & batched write-ops tape (zero cgocallbackg)
+** ===================================================================== */
+
 extern void lua_pushcclosure(lua_State *L, lua_CFunction fn, int n);
-extern void lua_pushinteger(lua_State *L, lua_Integer n);
-extern int lua_pcall(lua_State *L, int nargs, int nresults, int msgh);
-extern lua_Integer lua_tointeger(lua_State *L, int idx);
+
+static inline int cdl_ensure_sync(lua_State *L) {
+  if (L == NULL || !L->active) return 0;
+  if (!L->synced) {
+    cdl_sync_cb(L);
+    return L->synced;
+  }
+  return 1;
+}
+
+static inline int cdl_emit_room(lua_State *L) {
+  if (L->op_len >= CDL_TAPE_MAX) {
+    cdl_flush_sync_cb(L);
+    return L->synced;
+  }
+  return 1;
+}
+
+static inline void cdl_emit(lua_State *L, unsigned char op, int a, long long i,
+                            size_t len, void *p) {
+  cdl_Op *e = &L->tape[L->op_len++];
+  e->op = op;
+  e->a = a;
+  e->i = i;
+  e->len = len;
+  e->p = p;
+}
+
+static int cdl_arena_put(lua_State *L, const char *s, size_t len) {
+  int off;
+  if (len > (size_t)0x3fffffff) return -1;
+  if (L->str_used + (int)len > L->str_cap) {
+    int newcap = (L->str_cap == 0) ? 4096 : L->str_cap * 2;
+    char *np;
+    while (newcap < L->str_used + (int)len) newcap *= 2;
+    np = (char *)realloc(L->str_arena, (size_t)newcap);
+    if (np == NULL) return -1;
+    L->str_arena = np;
+    L->str_cap = newcap;
+  }
+  off = L->str_used;
+  if (len > 0) memcpy(L->str_arena + off, s, len);
+  L->str_used += (int)len;
+  return off;
+}
+
+static inline int cdl_find_str_cache(lua_State *L, const char *s, size_t len,
+                                     unsigned int h) {
+  int slot = (int)(h & (CDL_STRCACHE_SIZE - 1));
+  cdl_StrCache *e = &L->str_cache[slot];
+  if (e->valid && e->hash == h && e->len == len && memcmp(e->cstr, s, len) == 0) {
+    return slot;
+  }
+  return -1;
+}
+
+/* Returns slot pointer for valid stack/upvalue index, NULL otherwise.
+   *kind = 1: valid slot; 0: acceptable none/nil; -1: registry/unknown (use slow). */
+static inline cdl_Slot *cdl_slot_at(lua_State *L, int idx, int *kind) {
+  if (idx > 0) {
+    if (idx <= L->top) {
+      *kind = 1;
+      return &L->slots[idx - 1];
+    }
+    *kind = 0;
+    return NULL;
+  }
+  if (idx > CDL_REGISTRYINDEX) {
+    if (idx == 0) {
+      *kind = 0;
+      return NULL;
+    }
+    {
+      int abs = L->top + idx + 1;
+      if (abs >= 1 && abs <= L->top) {
+        *kind = 1;
+        return &L->slots[abs - 1];
+      }
+      *kind = 0;
+      return NULL;
+    }
+  }
+  if (idx == CDL_REGISTRYINDEX) {
+    *kind = -1;
+    return NULL;
+  }
+  {
+    int up = CDL_REGISTRYINDEX - idx;
+    if (up >= 1 && up <= L->nupvals) {
+      *kind = 1;
+      return &L->upvals[up - 1];
+    }
+    *kind = -1; /* C closure with >4 upvalues or light C func: ask Go */
+    return NULL;
+  }
+}
+
+static inline int cdl_stack_abs(lua_State *L, int idx) {
+  if (idx > 0) return (idx <= L->top) ? idx : -1;
+  if (idx < 0 && idx > CDL_REGISTRYINDEX) {
+    int abs = L->top + idx + 1;
+    return (abs >= 1 && abs <= L->top) ? abs : -1;
+  }
+  return -1;
+}
+
+int lua_gettop(lua_State *L) {
+  if (cdl_ensure_sync(L)) return L->top;
+  return cdl_gettop_slow(L);
+}
+
+int lua_absindex(lua_State *L, int idx) {
+  if (idx > 0 || idx <= CDL_REGISTRYINDEX) return idx;
+  if (cdl_ensure_sync(L)) return L->top + idx + 1;
+  return cdl_absindex_slow(L, idx);
+}
+
+int lua_checkstack(lua_State *L, int n) {
+  if (n < 0) return cdl_checkstack_slow(L, n);
+  if (cdl_ensure_sync(L) && L->top + n <= CDL_VSTACK_MAX) {
+    if (L->top + n <= 20) return 1;
+    if (cdl_emit_room(L)) {
+      cdl_emit(L, CDL_OP_CHECKSTACK, n, 0, 0, NULL);
+      return 1;
+    }
+  }
+  return cdl_checkstack_slow(L, n);
+}
+
+static int cdl_can_pop_op(unsigned char op) {
+  switch (op) {
+    case CDL_OP_PUSHNIL:
+    case CDL_OP_PUSHBOOL:
+    case CDL_OP_PUSHINT:
+    case CDL_OP_PUSHNUM:
+    case CDL_OP_PUSHLIGHTUD:
+    case CDL_OP_PUSHCACHEDSTR:
+    case CDL_OP_PUSHVALUE:
+    case CDL_OP_CREATETABLE:
+    case CDL_OP_GETGLOBAL_HIT:
+    case CDL_OP_PUSHSNAPKEY:
+    case CDL_OP_PUSHSNAPVAL:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+static inline void cdl_invalidate_snaps(lua_State *L) {
+  L->snap_count = 0;
+  L->iter_depth = 0;
+}
+
+static inline int cdl_find_snap(lua_State *L, long long tbl_id) {
+  int i;
+  for (i = 0; i < L->snap_count; i++) {
+    if (L->snaps[i].tbl_id == tbl_id) return i;
+  }
+  return -1;
+}
+
+static inline void cdl_pop1_keep_iter(lua_State *L) {
+  if (L->op_len > 0 && cdl_can_pop_op(L->tape[L->op_len - 1].op)) {
+    L->op_len--;
+    L->top--;
+  } else {
+    L->top--;
+    cdl_emit(L, CDL_OP_SETTOP, L->top, 0, 0, NULL);
+  }
+}
+
+void lua_settop(lua_State *L, int idx) {
+  if (cdl_ensure_sync(L)) {
+    int new_top = (idx >= 0) ? idx : (L->top + idx + 1);
+    if (new_top >= 0 && new_top <= CDL_VSTACK_MAX) {
+      if (new_top == L->top) return;
+      if (new_top < L->top) {
+        while (L->top > new_top && L->op_len > 0 &&
+               cdl_can_pop_op(L->tape[L->op_len - 1].op)) {
+          L->op_len--;
+          L->top--;
+        }
+        if (L->top > new_top) {
+          if (!cdl_emit_room(L)) {
+            cdl_settop_slow(L, idx);
+            return;
+          }
+          L->top = new_top;
+          cdl_emit(L, CDL_OP_SETTOP, new_top, 0, 0, NULL);
+        }
+        while (L->iter_depth > 0 &&
+               L->top <= L->iter_stack[L->iter_depth - 1].tbl_abs) {
+          L->iter_depth--;
+        }
+        return;
+      } else {
+        if (cdl_emit_room(L)) {
+          int k;
+          for (k = L->top; k < new_top; k++) {
+            memset(&L->slots[k], 0, sizeof(cdl_Slot));
+          }
+          L->top = new_top;
+          cdl_emit(L, CDL_OP_SETTOP, new_top, 0, 0, NULL);
+          return;
+        }
+      }
+    }
+  }
+  cdl_settop_slow(L, idx);
+}
+
+void lua_pop(lua_State *L, int n) { lua_settop(L, -(n)-1); }
+
+void lua_copy(lua_State *L, int fromidx, int toidx) {
+  if (cdl_ensure_sync(L)) {
+    int fk = 0, tk = 0;
+    cdl_Slot *fs = cdl_slot_at(L, fromidx, &fk);
+    cdl_Slot *ts = cdl_slot_at(L, toidx, &tk);
+    if (tk == 1 && ts != NULL && fk >= 0 && toidx > CDL_REGISTRYINDEX) {
+      int tabs = cdl_stack_abs(L, toidx);
+      int fabs = (fromidx > CDL_REGISTRYINDEX) ? lua_absindex(L, fromidx) : fromidx;
+      if (tabs >= 1 && cdl_emit_room(L)) {
+        if (fk == 1 && fs != NULL) {
+          *ts = *fs;
+        } else {
+          memset(ts, 0, sizeof(cdl_Slot));
+        }
+        cdl_emit(L, CDL_OP_COPY, fabs, (long long)tabs, 0, NULL);
+        L->iter_depth = 0;
+        return;
+      }
+    }
+  }
+  cdl_copy_slow(L, fromidx, toidx);
+}
+
+static void cdl_rev_slots(cdl_Slot *s, int from, int to) {
+  while (from < to) {
+    cdl_Slot tmp = s[from];
+    s[from] = s[to];
+    s[to] = tmp;
+    from++;
+    to--;
+  }
+}
+
+void lua_rotate(lua_State *L, int idx, int n) {
+  if (cdl_ensure_sync(L)) {
+    int abs = cdl_stack_abs(L, idx);
+    if (abs >= 1 && abs <= L->top) {
+      int seg = L->top - abs + 1;
+      int ok = (n >= 0) ? (n <= seg) : (-n <= seg);
+      if (ok && cdl_emit_room(L)) {
+        int p = abs - 1;
+        int t = L->top - 1;
+        int m = (n >= 0) ? (t - n) : (p - n - 1);
+        cdl_rev_slots(L->slots, p, m);
+        cdl_rev_slots(L->slots, m + 1, t);
+        cdl_rev_slots(L->slots, p, t);
+        cdl_emit(L, CDL_OP_ROTATE, abs, (long long)n, 0, NULL);
+        L->iter_depth = 0;
+        return;
+      }
+    }
+  }
+  cdl_rotate_slow(L, idx, n);
+}
+
+void lua_insert(lua_State *L, int idx) { lua_rotate(L, idx, 1); }
+
+void lua_remove(lua_State *L, int idx) {
+  lua_rotate(L, idx, -1);
+  lua_pop(L, 1);
+}
+
+/* ---- types & inspection ---- */
+
+static const char *const cdl_type_literals[11] = {
+    "no value", "nil",      "boolean",  "userdata", "number",
+    "string",   "table",    "function", "userdata", "thread",
+    "proto"};
+
+const char *lua_typename(lua_State *L, int tp) {
+  (void)L;
+  if (tp >= -1 && tp <= 9) return cdl_type_literals[tp + 1];
+  return "no value";
+}
+
+int lua_type(lua_State *L, int idx) {
+  if (cdl_ensure_sync(L)) {
+    int kind = 0;
+    cdl_Slot *s = cdl_slot_at(L, idx, &kind);
+    if (kind == 1) return (int)(s->tt & 0x0F);
+    if (kind == 0) return CDL_TNONE;
+  }
+  return cdl_type_slow(L, idx);
+}
+
+int lua_isnone(lua_State *L, int idx) { return lua_type(L, idx) == CDL_TNONE; }
+int lua_isnil(lua_State *L, int idx) { return lua_type(L, idx) == CDL_TNIL; }
+int lua_isnoneornil(lua_State *L, int idx) { return lua_type(L, idx) <= 0; }
+int lua_isboolean(lua_State *L, int idx) { return lua_type(L, idx) == CDL_TBOOLEAN; }
+int lua_istable(lua_State *L, int idx) { return lua_type(L, idx) == CDL_TTABLE; }
+int lua_isfunction(lua_State *L, int idx) { return lua_type(L, idx) == CDL_TFUNCTION; }
+int lua_isthread(lua_State *L, int idx) { return lua_type(L, idx) == CDL_TTHREAD; }
+int lua_islightuserdata(lua_State *L, int idx) { return lua_type(L, idx) == CDL_TLIGHTUSERDATA; }
+int lua_isuserdata(lua_State *L, int idx) {
+  int t = lua_type(L, idx);
+  return t == CDL_TUSERDATA || t == CDL_TLIGHTUSERDATA;
+}
+int lua_isstring(lua_State *L, int idx) {
+  int t = lua_type(L, idx);
+  return t == CDL_TSTRING || t == CDL_TNUMBER;
+}
+int lua_isinteger(lua_State *L, int idx) {
+  if (cdl_ensure_sync(L)) {
+    int kind = 0;
+    cdl_Slot *s = cdl_slot_at(L, idx, &kind);
+    if (kind == 1) return s->tt == CDL_VNUMINT;
+    if (kind == 0) return 0;
+  }
+  {
+    int ok = 0;
+    (void)cdl_tointegerx_slow(L, idx, &ok);
+    return ok;
+  }
+}
+int lua_isnumber(lua_State *L, int idx) {
+  if (cdl_ensure_sync(L)) {
+    int kind = 0;
+    cdl_Slot *s = cdl_slot_at(L, idx, &kind);
+    if (kind == 1) {
+      int t = s->tt & 0x0F;
+      if (t == CDL_TNUMBER) return 1;
+      if (t != CDL_TSTRING) return 0;
+    } else if (kind == 0) {
+      return 0;
+    }
+  }
+  return cdl_isnumber_slow(L, idx);
+}
+int lua_iscfunction(lua_State *L, int idx) {
+  if (cdl_ensure_sync(L)) {
+    int kind = 0;
+    cdl_Slot *s = cdl_slot_at(L, idx, &kind);
+    if (kind == 1) {
+      int vtag = s->tt & 0x3F;
+      return vtag == 0x16 || vtag == 0x26; /* LUA_VLCF or LUA_VCCL */
+    }
+    if (kind == 0) return 0;
+  }
+  return cdl_iscfunction_slow(L, idx);
+}
+
+/* ---- conversions (C <- stack) ---- */
+
+int lua_toboolean(lua_State *L, int idx) {
+  if (cdl_ensure_sync(L)) {
+    int kind = 0;
+    cdl_Slot *s = cdl_slot_at(L, idx, &kind);
+    if (kind == 1) {
+      return !(s->tt == CDL_TNIL || (s->tt == CDL_TBOOLEAN && s->i == 0));
+    }
+    if (kind == 0) return 0;
+  }
+  return cdl_toboolean_slow(L, idx);
+}
+
+lua_Integer lua_tointegerx(lua_State *L, int idx, int *isnum) {
+  if (cdl_ensure_sync(L)) {
+    int kind = 0;
+    cdl_Slot *s = cdl_slot_at(L, idx, &kind);
+    if (kind == 1) {
+      if (s->tt == CDL_VNUMINT) {
+        if (isnum != NULL) *isnum = 1;
+        return (lua_Integer)s->i;
+      }
+      if ((s->tt & 0x0F) != CDL_TNUMBER && (s->tt & 0x0F) != CDL_TSTRING) {
+        if (isnum != NULL) *isnum = 0;
+        return 0;
+      }
+    } else if (kind == 0) {
+      if (isnum != NULL) *isnum = 0;
+      return 0;
+    }
+  }
+  return cdl_tointegerx_slow(L, idx, isnum);
+}
+
+lua_Integer lua_tointeger(lua_State *L, int idx) {
+  return lua_tointegerx(L, idx, NULL);
+}
+
+lua_Number lua_tonumberx(lua_State *L, int idx, int *isnum) {
+  if (cdl_ensure_sync(L)) {
+    int kind = 0;
+    cdl_Slot *s = cdl_slot_at(L, idx, &kind);
+    if (kind == 1) {
+      if (s->tt == CDL_VNUMFLT) {
+        double d;
+        memcpy(&d, &s->i, sizeof(double));
+        if (isnum != NULL) *isnum = 1;
+        return (lua_Number)d;
+      }
+      if (s->tt == CDL_VNUMINT) {
+        if (isnum != NULL) *isnum = 1;
+        return (lua_Number)s->i;
+      }
+      if ((s->tt & 0x0F) != CDL_TSTRING) {
+        if (isnum != NULL) *isnum = 0;
+        return 0.0;
+      }
+    } else if (kind == 0) {
+      if (isnum != NULL) *isnum = 0;
+      return 0.0;
+    }
+  }
+  return cdl_tonumberx_slow(L, idx, isnum);
+}
+
+lua_Number lua_tonumber(lua_State *L, int idx) {
+  return lua_tonumberx(L, idx, NULL);
+}
+
+const char *lua_tolstring(lua_State *L, int idx, size_t *len) {
+  if (cdl_ensure_sync(L)) {
+    int kind = 0;
+    cdl_Slot *s = cdl_slot_at(L, idx, &kind);
+    if (kind == 1) {
+      int t = s->tt & 0x0F;
+      if (t == CDL_TSTRING && (s->flags & CDL_SLOT_HAS_PTR)) {
+        if (len != NULL) *len = s->slen;
+        return (const char *)s->ptr;
+      }
+      if (t != CDL_TSTRING && t != CDL_TNUMBER) {
+        if (len != NULL) *len = 0;
+        return NULL;
+      }
+    } else if (kind == 0) {
+      if (len != NULL) *len = 0;
+      return NULL;
+    }
+  }
+  return cdl_tolstring_slow(L, idx, len);
+}
+
+const char *lua_tostring(lua_State *L, int idx) {
+  return lua_tolstring(L, idx, NULL);
+}
+
+size_t lua_rawlen(lua_State *L, int idx) {
+  if (cdl_ensure_sync(L)) {
+    int kind = 0;
+    cdl_Slot *s = cdl_slot_at(L, idx, &kind);
+    if (kind == 1) {
+      int t = s->tt & 0x0F;
+      if (t == CDL_TSTRING || s->tt == CDL_VUSERDATA_CTB) return s->slen;
+      if (t != CDL_TTABLE) return 0;
+      if (s->i != 0 && L->snap_count > 0) {
+        int sn_idx = cdl_find_snap(L, s->i);
+        if (sn_idx >= 0) {
+          cdl_TblSnap *sn = &L->snaps[sn_idx];
+          if (sn->count == sn->dense_prefix) {
+            return (size_t)sn->dense_prefix;
+          }
+        }
+      }
+    } else if (kind == 0) {
+      return 0;
+    }
+  }
+  return cdl_rawlen_slow(L, idx);
+}
+
+void *lua_touserdata(lua_State *L, int idx) {
+  if (cdl_ensure_sync(L)) {
+    int kind = 0;
+    cdl_Slot *s = cdl_slot_at(L, idx, &kind);
+    if (kind == 1) {
+      if ((s->tt == CDL_TLIGHTUSERDATA || s->tt == CDL_VUSERDATA_CTB) &&
+          (s->flags & CDL_SLOT_HAS_PTR)) {
+        return s->ptr;
+      }
+      if (s->tt != CDL_TLIGHTUSERDATA && s->tt != CDL_VUSERDATA_CTB) {
+        return NULL;
+      }
+    } else if (kind == 0) {
+      return NULL;
+    }
+  }
+  return cdl_touserdata_slow(L, idx);
+}
+
+/* ---- push functions (C -> stack + tape) ---- */
+
+void lua_pushnil(lua_State *L) {
+  if (cdl_ensure_sync(L) && cdl_emit_room(L) && L->top < CDL_VSTACK_MAX) {
+    cdl_Slot *s = &L->slots[L->top++];
+    memset(s, 0, sizeof(cdl_Slot));
+    cdl_emit(L, CDL_OP_PUSHNIL, 0, 0, 0, NULL);
+    return;
+  }
+  cdl_pushnil_slow(L);
+}
+
+void lua_pushboolean(lua_State *L, int b) {
+  int bv = (b != 0) ? 1 : 0;
+  if (cdl_ensure_sync(L) && cdl_emit_room(L) && L->top < CDL_VSTACK_MAX) {
+    cdl_Slot *s = &L->slots[L->top++];
+    s->i = bv;
+    s->ptr = NULL;
+    s->slen = 0;
+    s->tt = CDL_TBOOLEAN;
+    s->flags = 0;
+    cdl_emit(L, CDL_OP_PUSHBOOL, bv, 0, 0, NULL);
+    return;
+  }
+  cdl_pushboolean_slow(L, bv);
+}
+
+void lua_pushinteger(lua_State *L, lua_Integer n) {
+  if (cdl_ensure_sync(L) && cdl_emit_room(L) && L->top < CDL_VSTACK_MAX) {
+    cdl_Slot *s = &L->slots[L->top++];
+    s->i = (long long)n;
+    s->ptr = NULL;
+    s->slen = 0;
+    s->tt = CDL_VNUMINT;
+    s->flags = 0;
+    cdl_emit(L, CDL_OP_PUSHINT, 0, (long long)n, 0, NULL);
+    return;
+  }
+  cdl_pushinteger_slow(L, n);
+}
+
+void lua_pushnumber(lua_State *L, lua_Number n) {
+  if (cdl_ensure_sync(L) && cdl_emit_room(L) && L->top < CDL_VSTACK_MAX) {
+    double d = (double)n;
+    long long bits = 0;
+    cdl_Slot *s = &L->slots[L->top++];
+    memcpy(&bits, &d, sizeof(double));
+    s->i = bits;
+    s->ptr = NULL;
+    s->slen = 0;
+    s->tt = CDL_VNUMFLT;
+    s->flags = 0;
+    cdl_emit(L, CDL_OP_PUSHNUM, 0, bits, 0, NULL);
+    return;
+  }
+  cdl_pushnumber_slow(L, n);
+}
+
+void lua_pushlightuserdata(lua_State *L, void *p) {
+  if (cdl_ensure_sync(L) && cdl_emit_room(L) && L->top < CDL_VSTACK_MAX) {
+    cdl_Slot *s = &L->slots[L->top++];
+    s->i = 0;
+    s->ptr = p;
+    s->slen = 0;
+    s->tt = CDL_TLIGHTUSERDATA;
+    s->flags = CDL_SLOT_HAS_PTR;
+    cdl_emit(L, CDL_OP_PUSHLIGHTUD, 0, 0, 0, p);
+    return;
+  }
+  cdl_pushlightuserdata_slow(L, p);
+}
+
+const char *lua_pushlstring(lua_State *L, const char *s, size_t len) {
+  const char *src = (s == NULL || len == 0) ? "" : s;
+  size_t slen = (s == NULL) ? 0 : len;
+  if (cdl_ensure_sync(L) && cdl_emit_room(L) && L->top < CDL_VSTACK_MAX) {
+    if (slen <= CDL_MAXSHORTLEN) {
+      unsigned int h = cdl_str_hash(src, slen);
+      int cslot = cdl_find_str_cache(L, src, slen, h);
+      if (cslot >= 0) {
+        char *cstr = L->str_cache[cslot].cstr;
+        cdl_Slot *dst = &L->slots[L->top++];
+        dst->i = 0;
+        dst->ptr = cstr;
+        dst->slen = slen;
+        dst->tt = CDL_VSHRSTR_CTB;
+        dst->flags = CDL_SLOT_HAS_PTR;
+        cdl_emit(L, CDL_OP_PUSHCACHEDSTR, cslot, 0, slen, NULL);
+        return cstr;
+      }
+    } else {
+      char *blk = (char *)malloc(slen + 1);
+      if (blk != NULL) {
+        cdl_Slot *dst = &L->slots[L->top++];
+        memcpy(blk, src, slen);
+        blk[slen] = '\0';
+        dst->i = 0;
+        dst->ptr = blk;
+        dst->slen = slen;
+        dst->tt = CDL_VLNGSTR_CTB;
+        dst->flags = CDL_SLOT_HAS_PTR;
+        cdl_emit(L, CDL_OP_PUSHLNGSTR, 0, 0, slen, blk);
+        return blk;
+      }
+    }
+  }
+  return cdl_pushlstring_slow(L, (char *)src, slen);
+}
+
+const char *lua_pushstring(lua_State *L, const char *s) {
+  if (s == NULL) {
+    lua_pushnil(L);
+    return NULL;
+  }
+  return lua_pushlstring(L, s, strlen(s));
+}
+
+void lua_pushvalue(lua_State *L, int idx) {
+  if (cdl_ensure_sync(L) && cdl_emit_room(L) && L->top < CDL_VSTACK_MAX) {
+    int kind = 0;
+    cdl_Slot *src = cdl_slot_at(L, idx, &kind);
+    if (kind == 1 && src != NULL) {
+      int push_idx = (idx > CDL_REGISTRYINDEX) ? lua_absindex(L, idx) : idx;
+      L->slots[L->top++] = *src;
+      cdl_emit(L, CDL_OP_PUSHVALUE, push_idx, 0, 0, NULL);
+      return;
+    }
+  }
+  cdl_pushvalue_slow(L, idx);
+}
+
+/* ---- table & global operations ---- */
+
+void lua_createtable(lua_State *L, int narr, int nrec) {
+  if (cdl_ensure_sync(L) && cdl_emit_room(L) && L->top < CDL_VSTACK_MAX) {
+    cdl_Slot *s = &L->slots[L->top++];
+    s->i = 0;
+    s->ptr = NULL;
+    s->slen = 0;
+    s->tt = CDL_VTABLE_CTB;
+    s->flags = CDL_SLOT_NO_MT;
+    cdl_emit(L, CDL_OP_CREATETABLE, narr, (long long)nrec, 0, NULL);
+    return;
+  }
+  cdl_createtable_slow(L, narr, nrec);
+}
+
+void lua_newtable(lua_State *L) { lua_createtable(L, 0, 0); }
+
+int lua_getmetatable(lua_State *L, int idx) {
+  if (cdl_ensure_sync(L)) {
+    int kind = 0;
+    cdl_Slot *s = cdl_slot_at(L, idx, &kind);
+    if (kind == 1 && (s->tt == CDL_VTABLE_CTB || s->tt == CDL_VUSERDATA_CTB) &&
+        (s->flags & CDL_SLOT_NO_MT)) {
+      return 0;
+    }
+  }
+  return cdl_getmetatable_slow(L, idx);
+}
+
+void lua_setfield(lua_State *L, int idx, const char *k) {
+  if (k != NULL && cdl_ensure_sync(L) && L->top >= 1) {
+    int abs = cdl_stack_abs(L, idx);
+    if (abs >= 1 && abs <= L->top) {
+      cdl_Slot *ts = &L->slots[abs - 1];
+      if (ts->tt == CDL_VTABLE_CTB && (ts->flags & CDL_SLOT_NO_MT) &&
+          cdl_emit_room(L)) {
+        size_t klen = strlen(k);
+        cdl_invalidate_snaps(L);
+        if (klen <= CDL_MAXSHORTLEN) {
+          unsigned int h = cdl_str_hash(k, klen);
+          int cslot = cdl_find_str_cache(L, k, klen, h);
+          if (cslot >= 0) {
+            L->top--;
+            cdl_emit(L, CDL_OP_SETFIELD_CACHED, abs, (long long)cslot, klen, NULL);
+            return;
+          }
+        }
+        {
+          int off = cdl_arena_put(L, k, klen);
+          if (off >= 0) {
+            L->top--;
+            cdl_emit(L, CDL_OP_SETFIELD_ARENA, abs, (long long)off, klen, NULL);
+            return;
+          }
+        }
+      }
+    }
+  }
+  cdl_setfield_slow(L, idx, (char *)k);
+}
+
+void lua_seti(lua_State *L, int idx, lua_Integer n) {
+  if (cdl_ensure_sync(L) && L->top >= 1) {
+    int abs = cdl_stack_abs(L, idx);
+    if (abs >= 1 && abs <= L->top) {
+      cdl_Slot *ts = &L->slots[abs - 1];
+      if (ts->tt == CDL_VTABLE_CTB && (ts->flags & CDL_SLOT_NO_MT) &&
+          cdl_emit_room(L)) {
+        cdl_invalidate_snaps(L);
+        L->top--;
+        cdl_emit(L, CDL_OP_SETI, abs, (long long)n, 0, NULL);
+        return;
+      }
+    }
+  }
+  cdl_seti_slow(L, idx, n);
+}
+
+void lua_rawseti(lua_State *L, int idx, lua_Integer n) {
+  if (cdl_ensure_sync(L) && L->top >= 1) {
+    int abs = cdl_stack_abs(L, idx);
+    if (abs >= 1 && abs <= L->top && L->slots[abs - 1].tt == CDL_VTABLE_CTB &&
+        cdl_emit_room(L)) {
+      cdl_invalidate_snaps(L);
+      L->top--;
+      cdl_emit(L, CDL_OP_RAWSETI, abs, (long long)n, 0, NULL);
+      return;
+    }
+  }
+  cdl_rawseti_slow(L, idx, n);
+}
+
+void lua_rawset(lua_State *L, int idx) {
+  if (cdl_ensure_sync(L) && L->top >= 2) {
+    int abs = cdl_stack_abs(L, idx);
+    if (abs >= 1 && abs <= L->top && L->slots[abs - 1].tt == CDL_VTABLE_CTB) {
+      cdl_Slot *ks = &L->slots[L->top - 2];
+      int valid_key = (ks->tt != CDL_TNIL);
+      if (valid_key && ks->tt == CDL_VNUMFLT) {
+        double d;
+        memcpy(&d, &ks->i, sizeof(double));
+        if (d != d) valid_key = 0; /* NaN key raises in Lua */
+      }
+      if (valid_key && cdl_emit_room(L)) {
+        cdl_invalidate_snaps(L);
+        L->top -= 2;
+        cdl_emit(L, CDL_OP_RAWSET, abs, 0, 0, NULL);
+        return;
+      }
+    }
+  }
+  cdl_rawset_slow(L, idx);
+}
+
+int lua_getglobal(lua_State *L, const char *name) {
+  if (name != NULL && cdl_ensure_sync(L) && L->globals_nomt &&
+      L->top < CDL_VSTACK_MAX) {
+    size_t nlen = strlen(name);
+    int g;
+    for (g = 0; g < CDL_GLBCACHE_SIZE; g++) {
+      cdl_GlbCache *ge = &L->glb_cache[g];
+      if (ge->valid && ge->len == nlen && memcmp(ge->name, name, nlen) == 0) {
+        if (cdl_emit_room(L) && L->top < CDL_VSTACK_MAX) {
+          L->slots[L->top++] = ge->slot;
+          cdl_emit(L, CDL_OP_GETGLOBAL_HIT, g, 0, 0, NULL);
+          return (int)(ge->slot.tt & 0x0F);
+        }
+        break;
+      }
+    }
+  }
+  return cdl_getglobal_slow(L, (char *)name);
+}
+
+void lua_setglobal(lua_State *L, const char *name) {
+  if (name != NULL && cdl_ensure_sync(L) && L->globals_nomt && L->top >= 1 &&
+      cdl_emit_room(L)) {
+    size_t nlen = strlen(name);
+    int g;
+    for (g = 0; g < CDL_GLBCACHE_SIZE; g++) {
+      cdl_GlbCache *ge = &L->glb_cache[g];
+      if (ge->valid && ge->len == nlen && memcmp(ge->name, name, nlen) == 0) {
+        ge->valid = 0;
+      }
+    }
+    if (nlen <= CDL_MAXSHORTLEN) {
+      unsigned int h = cdl_str_hash(name, nlen);
+      int cslot = cdl_find_str_cache(L, name, nlen, h);
+      if (cslot >= 0) {
+        L->top--;
+        cdl_emit(L, CDL_OP_SETGLOBAL_CACHED, 0, (long long)cslot, nlen, NULL);
+        return;
+      }
+    }
+    {
+      int off = cdl_arena_put(L, name, nlen);
+      if (off >= 0) {
+        L->top--;
+        cdl_emit(L, CDL_OP_SETGLOBAL_ARENA, 0, (long long)off, nlen, NULL);
+        return;
+      }
+    }
+  }
+  cdl_setglobal_slow(L, (char *)name);
+}
+
+int lua_getfield(lua_State *L, int idx, const char *k) {
+  if (k != NULL && cdl_ensure_sync(L) && L->snap_count > 0 &&
+      L->top < CDL_VSTACK_MAX && cdl_emit_room(L)) {
+    int kind = 0;
+    cdl_Slot *ts = cdl_slot_at(L, idx, &kind);
+    if (kind == 1 && ts->tt == CDL_VTABLE_CTB && ts->i != 0) {
+      int s = cdl_find_snap(L, ts->i);
+      if (s >= 0 && L->snaps[s].no_mt) {
+        cdl_TblSnap *sn = &L->snaps[s];
+        size_t klen = strlen(k);
+        int e;
+        for (e = sn->dense_prefix; e < sn->count; e++) {
+          cdl_Slot *ks = &sn->keys[e];
+          if ((ks->tt & 0x0F) == CDL_TSTRING && ks->slen == klen &&
+              (klen == 0 || memcmp(ks->ptr, k, klen) == 0)) {
+            L->slots[L->top++] = sn->vals[e];
+            cdl_emit(L, CDL_OP_PUSHSNAPVAL, s, e, 0, NULL);
+            return (int)(sn->vals[e].tt & 0x0F);
+          }
+        }
+        memset(&L->slots[L->top++], 0, sizeof(cdl_Slot));
+        cdl_emit(L, CDL_OP_PUSHNIL, 0, 0, 0, NULL);
+        return CDL_TNIL;
+      }
+    }
+  }
+  return cdl_getfield_slow(L, idx, (char *)k);
+}
+
+int lua_rawgeti(lua_State *L, int idx, lua_Integer n) {
+  if (cdl_ensure_sync(L) && L->snap_count > 0 &&
+      L->top < CDL_VSTACK_MAX && cdl_emit_room(L)) {
+    int kind = 0;
+    cdl_Slot *ts = cdl_slot_at(L, idx, &kind);
+    if (kind == 1 && ts->tt == CDL_VTABLE_CTB && ts->i != 0) {
+      int s = cdl_find_snap(L, ts->i);
+      if (s >= 0) {
+        cdl_TblSnap *sn = &L->snaps[s];
+        if (n >= 1 && n <= (lua_Integer)sn->dense_prefix) {
+          int e = (int)(n - 1);
+          L->slots[L->top++] = sn->vals[e];
+          cdl_emit(L, CDL_OP_PUSHSNAPVAL, s, e, 0, NULL);
+          return (int)(sn->vals[e].tt & 0x0F);
+        }
+        {
+          int e;
+          for (e = sn->dense_prefix; e < sn->count; e++) {
+            cdl_Slot *ks = &sn->keys[e];
+            if (ks->tt == CDL_VNUMINT && ks->i == (long long)n) {
+              L->slots[L->top++] = sn->vals[e];
+              cdl_emit(L, CDL_OP_PUSHSNAPVAL, s, e, 0, NULL);
+              return (int)(sn->vals[e].tt & 0x0F);
+            }
+          }
+        }
+        memset(&L->slots[L->top++], 0, sizeof(cdl_Slot));
+        cdl_emit(L, CDL_OP_PUSHNIL, 0, 0, 0, NULL);
+        return CDL_TNIL;
+      }
+    }
+  }
+  return cdl_rawgeti_slow(L, idx, n);
+}
+
+int lua_next(lua_State *L, int idx) {
+  if (cdl_ensure_sync(L) && L->top >= 1 && L->snap_count > 0) {
+    int abs = cdl_stack_abs(L, idx);
+    if (abs >= 1 && L->top == abs + 1) {
+      cdl_Slot *ts = &L->slots[abs - 1];
+      if (ts->tt == CDL_VTABLE_CTB && ts->i != 0) {
+        int s = cdl_find_snap(L, ts->i);
+        if (s >= 0) {
+          cdl_TblSnap *sn = &L->snaps[s];
+          cdl_Slot *ks = &L->slots[abs];
+          if (ks->tt == CDL_TNIL) {
+            while (L->iter_depth > 0 &&
+                   L->iter_stack[L->iter_depth - 1].tbl_abs >= abs) {
+              L->iter_depth--;
+            }
+            if (sn->count == 0) {
+              if (L->op_len + 1 <= CDL_TAPE_MAX) {
+                cdl_pop1_keep_iter(L);
+                return 0;
+              }
+            } else if (L->iter_depth < CDL_ITER_MAX &&
+                       L->op_len + 3 <= CDL_TAPE_MAX &&
+                       L->top + 1 <= CDL_VSTACK_MAX) {
+              cdl_IterFrame *fr;
+              cdl_pop1_keep_iter(L);
+              L->slots[L->top++] = sn->keys[0];
+              cdl_emit(L, CDL_OP_PUSHSNAPKEY, s, 0, 0, NULL);
+              L->slots[L->top++] = sn->vals[0];
+              cdl_emit(L, CDL_OP_PUSHSNAPVAL, s, 0, 0, NULL);
+              fr = &L->iter_stack[L->iter_depth++];
+              fr->tbl_id = ts->i;
+              fr->tbl_abs = abs;
+              fr->snap_idx = s;
+              fr->next_pos = 1;
+              return 1;
+            }
+          } else if (L->iter_depth > 0) {
+            cdl_IterFrame *fr = &L->iter_stack[L->iter_depth - 1];
+            if (fr->tbl_abs == abs && fr->tbl_id == ts->i &&
+                fr->snap_idx == s && fr->next_pos >= 1 &&
+                fr->next_pos <= sn->count) {
+              cdl_Slot *prev_k = &sn->keys[fr->next_pos - 1];
+              if (ks->tt == prev_k->tt && ks->i == prev_k->i &&
+                  ks->ptr == prev_k->ptr) {
+                if (fr->next_pos == sn->count) {
+                  if (L->op_len + 1 <= CDL_TAPE_MAX) {
+                    L->iter_depth--;
+                    cdl_pop1_keep_iter(L);
+                    return 0;
+                  }
+                } else if (L->op_len + 3 <= CDL_TAPE_MAX &&
+                           L->top + 1 <= CDL_VSTACK_MAX) {
+                  int pos = fr->next_pos++;
+                  cdl_pop1_keep_iter(L);
+                  L->slots[L->top++] = sn->keys[pos];
+                  cdl_emit(L, CDL_OP_PUSHSNAPKEY, s, pos, 0, NULL);
+                  L->slots[L->top++] = sn->vals[pos];
+                  cdl_emit(L, CDL_OP_PUSHSNAPVAL, s, pos, 0, NULL);
+                  return 1;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return cdl_next_slow(L, idx);
+}
+
+void lua_call(lua_State *L, int nargs, int nresults) {
+  cdl_call_slow(L, nargs, nresults);
+}
+
+int lua_pcall(lua_State *L, int nargs, int nresults, int msgh) {
+  return cdl_pcall_slow(L, nargs, nresults, msgh);
+}
+
+/* ---- lauxlib argument checkers ---- */
+
+lua_Integer luaL_checkinteger(lua_State *L, int arg) {
+  if (cdl_ensure_sync(L) && arg > 0 && arg <= L->top) {
+    cdl_Slot *s = &L->slots[arg - 1];
+    if (s->tt == CDL_VNUMINT) return (lua_Integer)s->i;
+  }
+  return cdl_checkinteger_slow(L, arg);
+}
+
+lua_Integer luaL_optinteger(lua_State *L, int arg, lua_Integer def) {
+  if (cdl_ensure_sync(L) && arg > 0) {
+    if (arg > L->top || L->slots[arg - 1].tt == CDL_TNIL) return def;
+    if (L->slots[arg - 1].tt == CDL_VNUMINT) return (lua_Integer)L->slots[arg - 1].i;
+  }
+  return cdl_optinteger_slow(L, arg, def);
+}
+
+lua_Number luaL_checknumber(lua_State *L, int arg) {
+  if (cdl_ensure_sync(L) && arg > 0 && arg <= L->top) {
+    cdl_Slot *s = &L->slots[arg - 1];
+    if (s->tt == CDL_VNUMFLT) {
+      double d;
+      memcpy(&d, &s->i, sizeof(double));
+      return (lua_Number)d;
+    }
+    if (s->tt == CDL_VNUMINT) return (lua_Number)s->i;
+  }
+  return cdl_checknumber_slow(L, arg);
+}
+
+lua_Number luaL_optnumber(lua_State *L, int arg, lua_Number def) {
+  if (cdl_ensure_sync(L) && arg > 0) {
+    if (arg > L->top || L->slots[arg - 1].tt == CDL_TNIL) return def;
+    if (L->slots[arg - 1].tt == CDL_VNUMFLT) {
+      double d;
+      memcpy(&d, &L->slots[arg - 1].i, sizeof(double));
+      return (lua_Number)d;
+    }
+    if (L->slots[arg - 1].tt == CDL_VNUMINT) {
+      return (lua_Number)L->slots[arg - 1].i;
+    }
+  }
+  return cdl_optnumber_slow(L, arg, def);
+}
+
+const char *luaL_checklstring(lua_State *L, int arg, size_t *l) {
+  if (cdl_ensure_sync(L) && arg > 0 && arg <= L->top) {
+    cdl_Slot *s = &L->slots[arg - 1];
+    if ((s->tt & 0x0F) == CDL_TSTRING && (s->flags & CDL_SLOT_HAS_PTR)) {
+      if (l != NULL) *l = s->slen;
+      return (const char *)s->ptr;
+    }
+  }
+  return cdl_checklstring_slow(L, arg, l);
+}
+
+const char *luaL_optlstring(lua_State *L, int arg, const char *def, size_t *l) {
+  if (cdl_ensure_sync(L) && arg > 0) {
+    if (arg > L->top || L->slots[arg - 1].tt == CDL_TNIL) {
+      if (l != NULL) *l = (def != NULL) ? strlen(def) : 0;
+      return def;
+    }
+    if ((L->slots[arg - 1].tt & 0x0F) == CDL_TSTRING &&
+        (L->slots[arg - 1].flags & CDL_SLOT_HAS_PTR)) {
+      if (l != NULL) *l = L->slots[arg - 1].slen;
+      return (const char *)L->slots[arg - 1].ptr;
+    }
+  }
+  return cdl_optlstring_slow(L, arg, (char *)def, l);
+}
 
 static int cdl_test_boom(lua_State *L) {
   return luaL_error(L, "boom %d (%s)", (int)lua_tointeger(L, 1), "x");

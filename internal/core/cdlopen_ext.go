@@ -180,14 +180,12 @@ func lua_callk(p *C.lua_State, nargs, nresults C.int, ctx C.lua_KContext, k C.lu
 		ci.cK = unsafe.Pointer(k)
 		ci.cCtx = int64(ctx)
 		L.CallK(int(nargs), int(nresults))
-		/* The call returned, so it did not yield: the C function goes
-		   on from here itself, and no continuation is due.  (C leaves
-		   'ci->u.c.k' set; this port must not, because the frame stays
-		   alive and a later yield would find a stale one.) */
 		ci.cK = nil
+		cdlSyncOut(L, p)
 		return
 	}
 	L.Call(int(nargs), int(nresults))
+	cdlSyncOut(L, p)
 }
 
 //export lua_pcallk
@@ -279,9 +277,12 @@ func lua_pcallk(p *C.lua_State, nargs, nresults, msgh C.int, ctx C.lua_KContext,
 			ci.cK = nil /* the call did not yield */
 		}
 		adjustresults(L, int(nresults))
+		cdlSyncOut(L, p)
 		return C.int(status)
 	}
-	return C.int(L.PCall(int(nargs), int(nresults), int(msgh)))
+	st := C.int(L.PCall(int(nargs), int(nresults), int(msgh)))
+	cdlSyncOut(L, p)
+	return st
 }
 
 //export lua_yieldk
@@ -311,9 +312,20 @@ func init() {
 		k := C.lua_KFunction(ci.cK)
 		p := L.statePtr()
 		slot, prev := cgoEnterState(L, p)
-		defer cgoLeaveFunc(L, slot, prev)
-		return int(C.cdl_call_kfunction(k, p, C.int(status),
+		wasActive := p.active
+		p.active = 1
+		cdlSyncOut(L, p)
+		defer func() {
+			p.active = wasActive
+			p.synced = 0
+			cgoLeaveFunc(L, slot, prev)
+		}()
+		n := int(C.cdl_call_kfunction(k, p, C.int(status),
 			C.lua_KContext(ci.cCtx)))
+		if p.op_len > 0 {
+			cdlFlushTape(L, p)
+		}
+		return n
 	}
 	cgoOnQuiet = func() {
 		if !cgoArDirty.Load() {
@@ -388,7 +400,15 @@ func lua_sethook(p *C.lua_State, f C.lua_Hook, mask, count C.int) {
 		fillDebug(&cAr, ar)
 		p := L.statePtr()
 		slot, prev := cgoEnterState(L, p)
+		wasActive := p.active
+		p.active = 1
+		cdlSyncOut(L, p)
 		defer func() {
+			if p.op_len > 0 {
+				cdlFlushTape(L, p)
+			}
+			p.active = wasActive
+			p.synced = 0
 			cgoArMu.Lock()
 			delete(cgoArs, uintptr(unsafe.Pointer(&cAr)))
 			cgoArMu.Unlock()

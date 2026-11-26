@@ -291,6 +291,7 @@ type State struct {
 	// cstateTok is the same block, so Close and the state's cleanup
 	// agree on freeing it once.
 	cstateTok *cstateBlock
+	cBridge   *cBridgeCache
 
 	// The allocator lua_setallocf has set, for lua_getallocf to hand
 	// back. Both are C-side only: an extension calls what it is given.
@@ -812,10 +813,14 @@ func (L *State) coMain() {
 // result tells whether the run ended because the thread was closed.
 func (L *State) coRun(args []Value, ccalls int) (status int, closed bool) {
 	status = LUA_OK
+	savedVM := L.inVM
+	savedNest := L.vmNest
 	L.errorJmp++ /* lua_resume runs body under luaD_rawrunprotected */
 	defer func() {
 		L.errorJmp--
 		if r := recover(); r != nil {
+			L.inVM = savedVM
+			L.vmNest = savedNest
 			switch x := r.(type) {
 			case *yieldAbort, *migrateAbort:
 				panic(x)
@@ -870,10 +875,14 @@ func (L *State) coRun(args []Value, ccalls int) (status int, closed bool) {
 
 func (L *State) coUnroll(args []Value, ccalls int) (status int, closed bool) {
 	status = LUA_OK
+	savedVM := L.inVM
+	savedNest := L.vmNest
 	L.errorJmp++
 	defer func() {
 		L.errorJmp--
 		if r := recover(); r != nil {
+			L.inVM = savedVM
+			L.vmNest = savedNest
 			status, closed = L.recoverCo(r)
 		}
 	}()
@@ -1135,9 +1144,9 @@ func (L *State) finishOp(ci *CallInfo) {
 		return
 	}
 	inst := cl.p.code[ci.savedpc-1]
-	switch inst.Op {
+	switch inst.Op() {
 	case OP_CALL:
-		if inst.C-1 >= 0 { /* fixed nresults: restore frame top */
+		if inst.C()-1 >= 0 { /* fixed nresults: restore frame top */
 			L.top = ci.top
 		}
 	case OP_TFORCALL:
@@ -1183,6 +1192,8 @@ func (L *State) unroll() {
 // the resume onto the coroutine goroutine and returns that goroutine's
 // response.
 func (L *State) resumeSync(ccalls int) (resp resumeResp) {
+	savedVM := L.inVM
+	savedNest := L.vmNest
 	L.inResumeSync = true
 	L.errorJmp++ /* sync resume: same recover role as lua_resume's protected body */
 	defer func() {
@@ -1192,6 +1203,8 @@ func (L *State) resumeSync(ccalls int) (resp resumeResp) {
 		if r == nil {
 			return
 		}
+		L.inVM = savedVM
+		L.vmNest = savedNest
 		switch x := r.(type) {
 		case *yieldAbort:
 			resp.status = LUA_YIELD
@@ -1288,10 +1301,14 @@ func (L *State) reexecOnGoroutine(ccalls int) resumeResp {
 
 // reexec is the goroutine side of reexecOnGoroutine.
 func (L *State) reexec() (status int, closed bool) {
+	savedVM := L.inVM
+	savedNest := L.vmNest
 	L.errorJmp++
 	defer func() {
 		L.errorJmp--
 		if r := recover(); r != nil {
+			L.inVM = savedVM
+			L.vmNest = savedNest
 			status, closed = L.recoverCo(r)
 		}
 	}()
@@ -1315,10 +1332,14 @@ func (L *State) continueOnGoroutine(ccalls int) resumeResp {
 // pushed, then the Lua that called it. Yields inside it park this
 // goroutine the ordinary way.
 func (L *State) finishMigrated() (status int, closed bool) {
+	savedVM := L.inVM
+	savedNest := L.vmNest
 	L.errorJmp++
 	defer func() {
 		L.errorJmp--
 		if r := recover(); r != nil {
+			L.inVM = savedVM
+			L.vmNest = savedNest
 			status, closed = L.recoverCo(r)
 		}
 	}()
@@ -1502,6 +1523,8 @@ func (L *State) rawRunProtected(f func()) (status int) {
 	   inflated and the next error would be reported as "error in error
 	   handling". Save relative to baseCcalls in case f() yields & resumes. */
 	savedLocal := L.nCcalls - L.baseCcalls
+	savedVM := L.inVM
+	savedNest := L.vmNest
 	L.errorJmp++ /* chain error handler (C: L->errorJmp = &lj) */
 	defer func() {
 		L.errorJmp-- /* restore previous (C: L->errorJmp = lj.previous) */
@@ -1510,46 +1533,58 @@ func (L *State) rawRunProtected(f func()) (status int) {
 			return
 		}
 		L.nCcalls = L.baseCcalls + savedLocal
-		switch x := r.(type) {
-		case *luaError:
-			status = x.status
-			/* The error object was copied into the panic because a
-			   Go defer between the throw and here — replPrompt's
-			   SetTop, for one — can pop it off the Lua stack before
-			   luaD_seterrorobj reads it. C's longjmp does not run
-			   those defers, so the object is still on top. Put the
-			   copy back; an object that was never popped is then
-			   on top twice, and seterrorobj keeps the top one. */
-			if L.top >= len(L.stack) {
-				L.reallocStack(len(L.stack) + EXTRA_STACK)
-			}
-			L.stack[L.top] = x.value
-			L.top++
-		case *closeSignal, *yieldAbort, *migrateAbort:
-			panic(x)
-		default:
-			/* A Go panic -- an index out of range, a failed type
-			   assertion -- is a bug in this port, not something a Lua
-			   program can cause, but it still has to come out as a Lua
-			   error, and one that says what happened: an empty message
-			   hides the only clue there is.
-
-			   The message goes on the stack as well as into the panic,
-			   because that is where the next 'luaD_seterrorobj' looks
-			   for it: C's 'luaG_runerror' pushes before it throws, and
-			   nothing else here does. */
-			if L.top >= len(L.stack) {
-				L.reallocStack(len(L.stack) + EXTRA_STACK)
-			}
-			var v Value
-			setsvalue(&v, luaS_newlstr(L, fmt.Sprintf("%v", r)))
-			L.stack[L.top] = v
-			L.top++
-			status = LUA_ERRRUN
-		}
+		L.inVM = savedVM
+		L.vmNest = savedNest
+		status = L.handleProtectedPanic(r)
 	}()
 	f()
 	return LUA_OK
+}
+
+func (L *State) rawRunProtectedCall(funcIdx, nResults int) (status int) {
+	savedLocal := L.nCcalls - L.baseCcalls
+	savedVM := L.inVM
+	savedNest := L.vmNest
+	L.errorJmp++
+	defer func() {
+		L.errorJmp--
+		r := recover()
+		if r == nil {
+			return
+		}
+		L.nCcalls = L.baseCcalls + savedLocal
+		L.inVM = savedVM
+		L.vmNest = savedNest
+		status = L.handleProtectedPanic(r)
+	}()
+	L.nny++
+	luaD_call(L, funcIdx, nResults)
+	L.nny--
+	return LUA_OK
+}
+
+//go:noinline
+func (L *State) handleProtectedPanic(r any) int {
+	switch x := r.(type) {
+	case *luaError:
+		if L.top >= len(L.stack) {
+			L.reallocStack(len(L.stack) + EXTRA_STACK)
+		}
+		L.stack[L.top] = x.value
+		L.top++
+		return x.status
+	case *closeSignal, *yieldAbort, *migrateAbort:
+		panic(x)
+	default:
+		if L.top >= len(L.stack) {
+			L.reallocStack(len(L.stack) + EXTRA_STACK)
+		}
+		var v Value
+		setsvalue(&v, luaS_newlstr(L, fmt.Sprintf("%v", r)))
+		L.stack[L.top] = v
+		L.top++
+		return LUA_ERRRUN
+	}
 }
 
 // ---------------------------------------------------------------------
