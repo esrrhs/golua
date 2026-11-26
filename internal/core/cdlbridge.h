@@ -35,8 +35,10 @@
    is compiled there at all. */
 #if !defined(_WIN32)
 #include <dlfcn.h>
+#include <sys/wait.h>
 #endif
 
+#include <errno.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -103,6 +105,8 @@ int cdl_isxdigit(int c);
    gmtime_r/localtime_r fails. */
 size_t cdl_strftime(char *buf, size_t maxsize, const char *fmt,
                     long long epoch, int utc);
+long long cdl_mktime(int *sec, int *min, int *hour, int *mday, int *mon,
+                     int *year, int *wday, int *yday, int *isdst);
 
 #include <stdlib.h>
 
@@ -228,16 +232,38 @@ extern char *cdl_pushlstring_cb(lua_State *L, char *s, size_t n);
 /* prepare pushes the error object; throw raises it. Split so luaL_error
    can free a heap-formatted message before the Go panic unwinds. */
 extern void cdl_error_prepare_cb(lua_State *L, char *s);
+extern void cdl_error_prepare_len_cb(lua_State *L, char *s, size_t n);
+extern void cdl_error_badopt_cb(lua_State *L, int opt);
 extern int cdl_error_throw_cb(lua_State *L);
 extern int cdl_gc_cb(lua_State *L, int what, int a1, int a2, int a3);
 /* the "invalid option" error of lua_pushfstring */
 extern int cdl_runerror_cb(lua_State *L, char *s);
+extern int cdl_badopt_cb(lua_State *L, int opt);
 
-/* ---- the variadic functions, defined in cdlbridge.c ---- */
+/* ---- functions defined in cdlbridge.c ---- */
 const char *lua_pushvfstring(lua_State *L, const char *fmt, va_list ap);
 const char *lua_pushfstring(lua_State *L, const char *fmt, ...);
 int luaL_error(lua_State *L, const char *fmt, ...);
-int lua_gc(lua_State *L, int what, ...);
+int lua_gc(lua_State *L, int what, int data);
+
+static inline int cdl_get_errno(void) { return errno; }
+static inline const char *cdl_strerror(int en) { return strerror(en); }
+/* Returns: 0 = exited with 0 (*code=0); 1 = exited non-zero (*code=exitstatus);
+   2 = signaled (*code=termsig). */
+static inline int cdl_decode_waitstatus(int stat, int *code) {
+#if !defined(_WIN32) && defined(WIFEXITED)
+  if (WIFEXITED(stat)) {
+    *code = WEXITSTATUS(stat);
+    return (*code == 0) ? 0 : 1;
+  }
+  if (WIFSIGNALED(stat)) {
+    *code = WTERMSIG(stat);
+    return 2;
+  }
+#endif
+  *code = stat;
+  return (stat == 0) ? 0 : 1;
+}
 
 /* test hooks: how many formatted buffers lua_pushfstring / luaL_error
    have not freed, and one call of each. */

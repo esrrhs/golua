@@ -11,6 +11,7 @@ package core
 import "C"
 
 import (
+	"sync"
 	"sync/atomic"
 	"unsafe"
 )
@@ -34,11 +35,16 @@ import (
 // serves both, and when a '__gc' is waiting the block is freed after the
 // metamethod has run, so that a C '__gc' still sees its own memory.
 func cgoNewUserBlock(L *State, sz int) unsafe.Pointer {
-	block := C.malloc(C.size_t(sz))
+	allocSz := sz
+	if allocSz <= 0 {
+		allocSz = 1
+	}
+	block := C.malloc(C.size_t(allocSz))
 	if block == nil {
+		L.Error2("not enough memory")
 		return nil
 	}
-	C.memset(block, 0, C.size_t(sz))
+	C.memset(block, 0, C.size_t(allocSz))
 	/* 5.3.4: one uservalue; val holds the C block pointer for ToUserData. */
 	u := luaS_newudata(L, unsafe.Pointer(block))
 	u.cblock = block
@@ -71,7 +77,6 @@ func udataCBlock(L *State, u *Udata) unsafe.Pointer {
 	}
 	C.memset(block, 0, C.size_t(udataBlockSize))
 	u.cblock = block
-	u.len = udataBlockSize
 	setUdataFinalizer(L, u) /* the block is freed with the userdata */
 	if udataBlockFill != nil {
 		udataBlockFill(u, block) /* a file handle: put a FILE* in it */
@@ -129,13 +134,36 @@ func (L *State) TypeError(arg int, tname string) int {
 	return L.ArgError(arg, tname+" expected, got "+typearg)
 }
 
-// cdlStatus turns the error a loader answers into the status code the C
-// API returns.  The loaders answer a plain error, so only "it failed"
-// survives; LUA_ERRSYNTAX is what PUC-Lua answers for a chunk that does
-// not compile, which is every failure a loader reports here.
+// cdlLoadStatus pushes the error object onto L's stack (matching C's
+// lua_load / luaL_loadfilex / luaL_loadbufferx contract) and returns the
+// exact Lua error status (LUA_ERRSYNTAX, LUA_ERRFILE, LUA_ERRRUN, ...).
+func cdlLoadStatus(L *State, err error) int {
+	if err == nil {
+		return LUA_OK
+	}
+	if le, ok := err.(*LuaError); ok {
+		if le.HasValue {
+			L.checkStack(1)
+			L.stack[L.top] = le.Value
+			L.top++
+		} else {
+			L.PushString(le.Message)
+		}
+		if le.Status != 0 {
+			return le.Status
+		}
+	} else {
+		L.PushString(err.Error())
+	}
+	return LUA_ERRSYNTAX
+}
+
 func cdlStatus(err error) int {
 	if err == nil {
 		return LUA_OK
+	}
+	if le, ok := err.(*LuaError); ok && le.Status != 0 {
+		return le.Status
 	}
 	return LUA_ERRSYNTAX
 }
@@ -178,8 +206,13 @@ func cdlTestUserData(L *State, arg int, tname *TString, check bool) unsafe.Point
 // two functions and the two upvalue numbers as arguments rather than
 // reading them from the stack.
 func dbUpValueJoin2(L *State, f1, n1, f2, n2 int) {
-	a := clLvalue(index2value(L, f1))
-	b := clLvalue(index2value(L, f2))
+	va := index2value(L, f1)
+	vb := index2value(L, f2)
+	if !ttisLclosure(va) || !ttisLclosure(vb) {
+		return
+	}
+	a := clLvalue(va)
+	b := clLvalue(vb)
 	if a == nil || b == nil {
 		return
 	}
@@ -204,9 +237,36 @@ func dbUpValueJoin2(L *State, f1, n1, f2, n2 int) {
 // name of the running function by searching package.loaded for it --
 // would keep answering the same one.  Wrapping each in a closure of its
 // own gives it the identity C gets from the address of its function.
+var cFuncZeroCache sync.Map // unsafe.Pointer -> *CClosure
+
 func cdlPushCClosure(L *State, f GoFunc, nup int) {
+	cdlPushCClosurePtr(L, f, nil, nup)
+}
+
+func cdlPushCClosurePtr(L *State, f GoFunc, cptr unsafe.Pointer, nup int) {
+	if nup < 0 || nup > MAXUPVAL {
+		panic("upvalue index too large")
+	}
+	if nup > L.GetTop() {
+		panic("not enough elements in the stack")
+	}
+	if nup == 0 && cptr != nil {
+		var cl *CClosure
+		if v, ok := cFuncZeroCache.Load(cptr); ok {
+			cl = v.(*CClosure)
+		} else {
+			created := &CClosure{nupvalues: 0, f: f, cFuncPtr: cptr}
+			actual, _ := cFuncZeroCache.LoadOrStore(cptr, created)
+			cl = actual.(*CClosure)
+		}
+		L.checkStack(1)
+		setclCvalue(&L.stack[L.top], cl)
+		L.top++
+		return
+	}
 	cl := luaF_newCclosure(L, nup)
 	cl.f = f
+	cl.cFuncPtr = cptr
 	L.checkStack(1)
 	L.top -= nup
 	for i := 0; i < nup; i++ {

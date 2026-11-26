@@ -134,7 +134,7 @@ func tableAddField(L *State, b *Buffer, i int64) {
 	L.GetI(1, i)
 	if !L.IsString(-1) {
 		L.Error2("invalid value (%s) at index %d in table for 'concat'",
-			L.TypeName(-1), i)
+			L.TypeName(-1), int32(i))
 	}
 	b.AddValue()
 }

@@ -4,7 +4,6 @@ package core
 
 import (
 	"math"
-	"unsafe"
 )
 
 const MAXREGS = 255
@@ -235,6 +234,7 @@ func luaK_jumpto(fs *FuncState, t int) {
 
 func luaK_code(fs *FuncState, i Instruction) int {
 	dischargejpc(fs) /* 'pc' will change */
+	growlimit(fs.ls.L, fs.pc+1, maxInt, "opcodes")
 	f := fs.f
 	if len(f.code) <= fs.pc {
 		f.code = append(f.code, Instruction{})
@@ -334,6 +334,7 @@ func addk(fs *FuncState, key, v *Value) int {
 	}
 	/* constant not found; create a new entry */
 	k := fs.nk
+	growlimit(L, fs.nk+1, MAXARG_Ax, "constants")
 	/* numerical value does not need GC barrier;
 	   table has no metatable, so it does not need to invalidate cache */
 	setivalue(idx, int64(k))
@@ -353,12 +354,14 @@ func luaK_stringK(fs *FuncState, s *TString) int {
 	return addk(fs, &o, &o) /* use string itself as key */
 }
 
+// luaVIntK is an internal compiler-only non-collectable tag for integer keys in
+// LexState.h so integer constants never collide with equal-valued floats while
+// keeping Value.p == nil (never forging non-pointer bits into unsafe.Pointer).
+const luaVIntK = LUA_TLIGHTUSERDATA | (1 << 4)
+
 func luaK_intK(fs *FuncState, n int64) int {
-	/* Integers use lightuserdata as keys to avoid collision with floats
-	   of the same numeric value (lcode.c luaK_intK, Lua 5.3.4:
-	   setpvalue(&k, cast(void*, cast(size_t, n)))). */
 	var k, o Value
-	setpvalue(&k, *(*unsafe.Pointer)(unsafe.Pointer(&n)))
+	k = Value{tt: luaVIntK, i: n}
 	setivalue(&o, n)
 	return addk(fs, &k, &o)
 }

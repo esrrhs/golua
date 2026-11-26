@@ -237,13 +237,15 @@ int  lua_isnoneornil(lua_State *L, int idx);
 lua_Number  lua_tonumberx(lua_State *L, int idx, int *isnum);
 lua_Integer lua_tointegerx(lua_State *L, int idx, int *isnum);
 int         lua_toboolean(lua_State *L, int idx);
+extern const char lua_ident[];
+
 const char *lua_tolstring(lua_State *L, int idx, size_t *len);
 const char *lua_tostring(lua_State *L, int idx);   /* macro in PUC-Lua */
-lua_Unsigned lua_rawlen(lua_State *L, int idx);
+size_t      lua_rawlen(lua_State *L, int idx);
 lua_CFunction lua_tocfunction(lua_State *L, int idx);
 void        *lua_touserdata(lua_State *L, int idx);
 lua_State   *lua_tothread(lua_State *L, int idx);
-void        *lua_topointer(lua_State *L, int idx);
+const void  *lua_topointer(lua_State *L, int idx);
 const char  *lua_getupvalue(lua_State *L, int funcindex, int n);
 const char  *lua_setupvalue(lua_State *L, int funcindex, int n);
 lua_Number  lua_tonumber(lua_State *L, int idx);   /* macro in PUC-Lua */
@@ -316,7 +318,7 @@ int  lua_yield(lua_State *L, int nresults);
 
 
 /* ---- garbage collection, hooks, misc ---- */
-int lua_gc(lua_State *L, int what, ...);
+int lua_gc(lua_State *L, int what, int data);
 void lua_sethook(lua_State *L, lua_Hook f, int mask, int count);
 lua_Hook lua_gethook(lua_State *L);
 int lua_gethookmask(lua_State *L);

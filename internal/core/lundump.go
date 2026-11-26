@@ -33,6 +33,7 @@ type LoadState struct {
 	data []byte
 	pos  int
 	name string
+	more func() []byte
 }
 
 // loadError is C error(): "%s: %s precompiled chunk" + LUA_ERRSYNTAX.
@@ -45,9 +46,28 @@ func (S *LoadState) loadError(why string) {
 	luaD_throw(S.L, LUA_ERRSYNTAX)
 }
 
+func (S *LoadState) ensure(n int) bool {
+	if n < 0 {
+		return false
+	}
+	for len(S.data)-S.pos < n && S.more != nil {
+		piece := S.more()
+		if len(piece) == 0 {
+			S.more = nil
+			break
+		}
+		if S.pos > 0 {
+			S.data = append(S.data[:0], S.data[S.pos:]...)
+			S.pos = 0
+		}
+		S.data = append(S.data, piece...)
+	}
+	return n <= len(S.data)-S.pos
+}
+
 // loadBlock is C LoadBlock / LoadVector: read size bytes or "truncated".
 func (S *LoadState) loadBlock(n int) []byte {
-	if n < 0 || S.pos+n > len(S.data) {
+	if !S.ensure(n) {
 		S.loadError("truncated")
 	}
 	b := S.data[S.pos : S.pos+n]
@@ -101,7 +121,7 @@ func (S *LoadState) loadString() *TString {
 func (S *LoadState) loadCode(f *Proto) {
 	n := S.loadInt()
 	/* Go hardening: n<0 / remaining-bytes (C LoadVector overruns/asserts). */
-	if n < 0 || n > (len(S.data)-S.pos)/4 {
+	if n < 0 || n > maxInt/4 || !S.ensure(n*4) {
 		S.loadError("truncated")
 	}
 	f.code = make([]Instruction, n)
@@ -114,7 +134,7 @@ func (S *LoadState) loadCode(f *Proto) {
 
 func (S *LoadState) loadConstants(f *Proto) {
 	n := S.loadInt()
-	if n < 0 {
+	if n < 0 || !S.ensure(n) {
 		S.loadError("truncated")
 	}
 	f.k = make([]Value, n) /* C: newvector + setnilvalue loop (GC); make is nil */
@@ -132,7 +152,11 @@ func (S *LoadState) loadConstants(f *Proto) {
 		case LUA_TNUMINT:
 			setivalue(o, S.loadInteger())
 		case LUA_TSHRSTR, LUA_TLNGSTR:
-			setsvalue(o, S.loadString()) /* C: setsvalue2n (barrier; Go GC N/A) */
+			ts := S.loadString()
+			if ts == nil {
+				S.loadError("corrupted")
+			}
+			setsvalue(o, ts) /* C: setsvalue2n (barrier; Go GC N/A) */
 		default:
 			/* C: lua_assert(0) (no-op in release → leaves nil). Go: reject. */
 			S.loadError("corrupted")
@@ -142,7 +166,7 @@ func (S *LoadState) loadConstants(f *Proto) {
 
 func (S *LoadState) loadProtos(f *Proto) {
 	n := S.loadInt()
-	if n < 0 {
+	if n < 0 || !S.ensure(n) {
 		S.loadError("truncated")
 	}
 	f.p = make([]*Proto, n) /* C null-inits then newproto; make is nil */
@@ -155,7 +179,7 @@ func (S *LoadState) loadProtos(f *Proto) {
 
 func (S *LoadState) loadUpvalues(f *Proto) {
 	n := S.loadInt()
-	if n < 0 {
+	if n < 0 || n > maxInt/2 || !S.ensure(n*2) {
 		S.loadError("truncated")
 	}
 	f.upvalues = make([]Upvaldesc, n) /* C nulls .name first (GC) */
@@ -169,7 +193,7 @@ func (S *LoadState) loadUpvalues(f *Proto) {
 
 func (S *LoadState) loadDebug(f *Proto) {
 	n := S.loadInt()
-	if n < 0 {
+	if n < 0 || n > maxInt/4 || !S.ensure(n*4) {
 		S.loadError("truncated")
 	}
 	f.lineinfo = make([]int32, n)
@@ -178,7 +202,7 @@ func (S *LoadState) loadDebug(f *Proto) {
 		f.lineinfo[i] = int32(S.loadInt()) /* C: LoadVector of int (absolute lines) */
 	}
 	n = S.loadInt()
-	if n < 0 {
+	if n < 0 || n > maxInt/9 || !S.ensure(n*9) {
 		S.loadError("truncated")
 	}
 	f.locvars = make([]LocVar, n)
@@ -189,7 +213,7 @@ func (S *LoadState) loadDebug(f *Proto) {
 		f.locvars[i].endpc = S.loadInt()
 	}
 	n = S.loadInt()
-	if n < 0 {
+	if n < 0 || !S.ensure(n) {
 		S.loadError("truncated")
 	}
 	/* C: for i<n: f->upvalues[i].name = LoadString (no check vs sizeupvalues).
@@ -261,6 +285,10 @@ func (S *LoadState) checkHeader() {
 //
 // Stack: matches C — setclLvalue + inctop before LoadFunction.
 func luaU_undump(L *State, data []byte, name string) *LClosure {
+	return luaU_undumpStream(L, data, nil, name)
+}
+
+func luaU_undumpStream(L *State, data []byte, more func() []byte, name string) *LClosure {
 	var S LoadState
 	switch {
 	case len(name) > 0 && (name[0] == '@' || name[0] == '='):
@@ -272,7 +300,8 @@ func luaU_undump(L *State, data []byte, name string) *LClosure {
 	}
 	S.L = L
 	S.data = data
-	if len(data) == 0 || data[0] != dmpSignature[0] {
+	S.more = more
+	if !S.ensure(1) || S.data[0] != dmpSignature[0] {
 		S.loadError("not a")
 	}
 	S.pos = 1
@@ -283,7 +312,9 @@ func luaU_undump(L *State, data []byte, name string) *LClosure {
 	L.top++                          /* C: luaD_inctop(L) */
 	cl.p = luaF_newproto(L)
 	S.loadFunction(cl.p, nil)
-	/* C: lua_assert(cl->nupvalues == cl->p->sizeupvalues); luai_verifycode(...) */
+	if cl.nupvalues != cl.p.sizeupvalues {
+		S.loadError("corrupted")
+	}
 	return cl
 }
 
@@ -291,6 +322,7 @@ func luaU_undump(L *State, data []byte, name string) *LClosure {
 // C skips when mode==NULL; Go has no nil string — empty mode rejects (call
 // sites pass "bt" / "b" / "t").
 func checkLoadMode(L *State, mode, x string) {
+	mode = luaCStr(mode)
 	if !strings.ContainsRune(mode, rune(x[0])) {
 		ts := pushfString(L, "attempt to load a %s chunk (mode is '%s')", x, mode)
 		L.checkStack(1)
@@ -304,30 +336,7 @@ func checkLoadMode(L *State, mode, x string) {
 // (ldo.c / lapi.c) around luaU_undump (FLAG composition; not in lundump.c).
 // Matches C luaD_protectedparser: incnny around the protected body.
 func luaU_loadBinary(L *State, data []byte, chunkname, mode string) error {
-	oldtop := L.top
-	incnny(L) /* cannot yield during parsing — C luaD_protectedparser */
-	status := L.rawRunProtected(func() {
-		checkLoadMode(L, mode, "binary")
-		cl := luaU_undump(L, data, chunkname) /* pushes cl (C undump) */
-		luaF_initupvals(L, cl)                /* C f_parser after undump */
-		if cl.nupvalues >= 1 {
-			/* C lua_load: set registry globals as 1st upvalue (_ENV) */
-			var gt Value
-			sethvalue(&gt, L.rawGetRegistryGlobals())
-			setobj(upvalValue(cl.upvals[0]), &gt)
-		}
-		/* cl already on stack from undump — do not push again */
-	})
-	decnny(L)
-	if status != LUA_OK {
-		msg := ""
-		if L.top > oldtop {
-			msg = valueToStr(&L.stack[L.top-1])
-		}
-		L.top = oldtop
-		return &LuaError{Status: status, Message: msg}
-	}
-	return nil
+	return L.LoadStream(data, nil, chunkname, mode)
 }
 
 // 5.3 bit layout (lopcodes.h): OP:6 A:8 C:9 B:9 — pack/unpack for

@@ -15,7 +15,7 @@ package core
 // EOZ marks the end of the input stream (lzio.h).
 const EOZ = -1
 
-const maxInt = int(^uint(0) >> 1)
+const maxInt = 0x7fffffff /* llimits.h MAX_INT = INT_MAX (32-bit C int) */
 
 // FIRST_RESERVED — llex.h 5.3.4 (#define FIRST_RESERVED 257).
 const FIRST_RESERVED = 257
@@ -83,11 +83,15 @@ var luaX_tokens = []string{
 	"<number>", "<integer>", "<name>", "<string>",
 }
 
-// reservedTokens maps a reserved word to its token. PUC-Lua stores the
-// index in TString.extra and pins the string with luaC_fix; we have no GC
-// and the intern table may be flushed, so a global map is the safe
-// equivalent.
-var reservedTokens = map[string]int{}
+// reservedTokens maps a reserved word to its token. Populated once at package
+// init and read-only thereafter, so concurrent States can lex without racing.
+var reservedTokens = func() map[string]int {
+	m := make(map[string]int, NUM_RESERVED)
+	for i := 0; i < NUM_RESERVED; i++ {
+		m[luaX_tokens[i]] = FIRST_RESERVED + i
+	}
+	return m
+}()
 
 // SemInfo is the semantic information of a token (llex.h).
 type SemInfo struct {
@@ -242,8 +246,6 @@ func luaX_init(L *State) {
 	luaS_new(L, LUA_ENV) /* C: create env name + luaC_fix; no fix under Go GC */
 	for i := 0; i < NUM_RESERVED; i++ {
 		luaS_new(L, luaX_tokens[i])
-		reservedTokens[luaX_tokens[i]] = FIRST_RESERVED + i
-		/* C: ts->extra = i+1; reserved via reservedTokens map (no TString.extra) */
 	}
 }
 

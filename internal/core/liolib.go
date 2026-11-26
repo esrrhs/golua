@@ -773,6 +773,7 @@ func (rn *ioNumReader) next() bool {
 		return false
 	}
 	rn.buff = append(rn.buff, byte(rn.c))
+	rn.n++
 	b, err := rn.r.ReadByte()
 	if err != nil {
 		rn.c = -1
@@ -924,8 +925,9 @@ func ioReadChars(L *State, s *ioStream, n int64) bool {
 	if n < 0 {
 		/* C hands 'n' to the allocator as a 'size_t', so a negative
 		   count asks for SIZE_MAX bytes and no allocator has those:
-		   'file:read(-1)' reports "not enough memory for buffer allocation". */
-		luaG_runerror(L, "not enough memory for buffer allocation")
+		   'file:read(-1)' reports "not enough memory for buffer allocation"
+		   via luaL_error (with chunk:line prefix). */
+		L.Error2("not enough memory for buffer allocation")
 	}
 	if s.reader() == nil {
 		L.PushString("")
@@ -934,7 +936,7 @@ func ioReadChars(L *State, s *ioStream, n int64) bool {
 	/* C: luaL_prepbuffsize(&b, n) then fread of n. Counts too large to
 	   allocate fail with the same OOM message (closer than empty+fail). */
 	if n > int64(1)<<31 {
-		luaG_runerror(L, "not enough memory for buffer allocation")
+		L.Error2("not enough memory for buffer allocation")
 	}
 	if n > 1<<20 {
 		b, _ := io.ReadAll(io.LimitReader(s.bufferedReader(), n))
@@ -1418,6 +1420,8 @@ func ioFSetVBuf(L *State) int {
 	sz := L.OptInteger(3, ioBufSize)
 	if sz < 0 {
 		sz = 0
+	} else if sz > 16<<20 {
+		sz = 16 << 20
 	}
 	s.vbuf = modenames[op]
 	s.vbufsz = int(sz)

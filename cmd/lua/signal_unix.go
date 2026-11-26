@@ -37,7 +37,7 @@ func ensureSIGINTGoroutine() {
 			for range sigCh {
 				if sigCount.Add(1) == 1 {
 					if L != nil {
-						L.SetInterruptHook()
+						L.RequestInterrupt()
 					}
 				} else {
 					os.Exit(2) /* second INT: die like SIG_DFL */

@@ -207,14 +207,14 @@ func luaT_callTMres(L *State, f, p1, p2 *Value, res int) {
 
 // luaT_callbinTM tries p1 then p2; calls TM with one result (ltm.c).
 func luaT_callbinTM(L *State, p1, p2 *Value, res int, event TMS) bool {
-	tm := luaT_gettmbyobj(L, p1, event) /* try first operand */
-	if ttisnil(tm) {
-		tm = luaT_gettmbyobj(L, p2, event) /* try second operand */
+	tmv := slotVal(luaT_gettmbyobj(L, p1, event)) /* try first operand */
+	if ttisnil(&tmv) {
+		tmv = slotVal(luaT_gettmbyobj(L, p2, event)) /* try second operand */
 	}
-	if ttisnil(tm) {
+	if ttisnil(&tmv) {
 		return false
 	}
-	luaT_callTMres(L, tm, p1, p2, res)
+	luaT_callTMres(L, &tmv, p1, p2, res)
 	return true
 }
 

@@ -16,6 +16,7 @@ package core
 import (
 	"math"
 	"strings"
+	"weak"
 )
 
 const MAXTAGLOOP = 2000
@@ -121,6 +122,14 @@ func luaV_shiftl(x, y int64) int64 {
 
 // luaV_concat concatenates the 'total' values on top of the stack.
 func luaV_concat(L *State, total int) {
+	if L.co != nil && L.co.sync && L.inVM {
+		for k := L.top - total; k < L.top; k++ {
+			v := &L.stack[k]
+			if !ttisstring(v) && !cvt2str(v) {
+				L.migrateNested()
+			}
+		}
+	}
 	for {
 		top := L.top
 		n := 2
@@ -179,30 +188,44 @@ func tostringInPlace(L *State, o *Value) bool {
 // luaV_finishget finishes a table access 'val = t[key]' (lvm.c).
 func luaV_finishget(L *State, t, key *Value, val int, slot *Value) {
 	L.migrateNested()
+	var tCopy Value
 	for loop := 0; loop < MAXTAGLOOP; loop++ {
-		var tm *Value
+		var tmv Value
 		if slot == nil { /* 't' is not a table? */
-			tm = luaT_gettmbyobj(L, t, TM_INDEX)
+			tm := luaT_gettmbyobj(L, t, TM_INDEX)
 			if notm(tm) {
 				luaG_typeerror(L, t, "index") /* no metamethod */
 				return
 			}
+			tmv = slotVal(tm)
+			if ttisnil(&tmv) {
+				luaG_typeerror(L, t, "index")
+				return
+			}
 		} else { /* 't' is a table */
-			tm = fasttm(L, hvalue(t).metatable, TM_INDEX)
+			tm := fasttm(L, hvalue(t).metatable, TM_INDEX)
 			if tm == nil { /* no metamethod? */
 				setnilvalue(&L.stack[val]) /* result is nil */
 				return
 			}
+			tmv = slotVal(tm)
+			if ttisnil(&tmv) {
+				setnilvalue(&L.stack[val])
+				return
+			}
 		}
-		if ttisfunction(tm) { /* is metamethod a function? */
-			luaT_callTMres(L, tm, t, key, val)
+		if ttisfunction(&tmv) { /* is metamethod a function? */
+			luaT_callTMres(L, &tmv, t, key, val)
 			return
 		}
-		t = tm /* else try to access 'tm[key]' */
+		tCopy = tmv
+		t = &tCopy /* else try to access 'tm[key]' */
 		slot = vmFastGet(L, t, key)
 		if slot != nil && !isempty(slot) {
-			L.stack[val] = slotVal(slot)
-			return
+			if sv := slotVal(slot); !isempty(&sv) {
+				L.stack[val] = sv
+				return
+			}
 		}
 	}
 	luaG_runerror(L, "'__index' chain too long; possible loop")
@@ -211,28 +234,38 @@ func luaV_finishget(L *State, t, key *Value, val int, slot *Value) {
 // luaV_finishset finishes a table assignment 't[key] = val' (lvm.c).
 func luaV_finishset(L *State, t, key, val *Value, slot *Value) {
 	L.migrateNested()
+	var tCopy Value
 	for loop := 0; loop < MAXTAGLOOP; loop++ {
-		var tm *Value
+		var tmv Value
 		if slot != nil { /* is 't' a table? */
 			h := hvalue(t)
-			tm = fasttm(L, h.metatable, TM_NEWINDEX)
-			if tm == nil { /* no metamethod? */
+			tm := fasttm(L, h.metatable, TM_NEWINDEX)
+			if tm != nil {
+				tmv = slotVal(tm)
+			}
+			if tm == nil || ttisnil(&tmv) { /* no metamethod? */
 				luaH_setval(L, h, key, val) /* 5.3.4: nilobject→newkey then setobj2t */
 				invalidateTMcache(h)
 				return
 			}
 		} else { /* not a table; check metamethod */
-			tm = luaT_gettmbyobj(L, t, TM_NEWINDEX)
+			tm := luaT_gettmbyobj(L, t, TM_NEWINDEX)
 			if notm(tm) {
 				luaG_typeerror(L, t, "index")
 				return
 			}
+			tmv = slotVal(tm)
+			if ttisnil(&tmv) {
+				luaG_typeerror(L, t, "index")
+				return
+			}
 		}
-		if ttisfunction(tm) { /* is metamethod a function? */
-			luaT_callTM(L, tm, t, key, val)
+		if ttisfunction(&tmv) { /* is metamethod a function? */
+			luaT_callTM(L, &tmv, t, key, val)
 			return
 		}
-		t = tm /* else repeat assignment over 'tm' */
+		tCopy = tmv
+		t = &tCopy /* else repeat assignment over 'tm' */
 		slot = vmFastGet(L, t, key)
 		if slot != nil && !isempty(slot) {
 			luaH_setSlotVal(hvalue(t), slot, val)
@@ -255,7 +288,7 @@ func vmFastGet(L *State, t, key *Value) *Value {
 
 // getcached returns p.cache if it has the same upvalues the new closure would.
 func getcached(p *Proto, encup []*UpVal, L *State, base int) *LClosure {
-	c := p.cache
+	c := p.cache.Value()
 	if c == nil {
 		return nil
 	}
@@ -287,7 +320,7 @@ func pushclosure(L *State, p *Proto, encup []*UpVal, base, ra int) {
 			ncl.upvals[i] = encup[uv[i].idx]
 		}
 	}
-	p.cache = ncl /* 5.3: reuse when upvalues match (no GC color check here) */
+	p.cache = weak.Make(ncl) /* 5.3: weak reuse when upvalues match (lgc.c clears white cache) */
 }
 
 // savestate saves the current pc and puts the stack top at the end of
@@ -409,6 +442,11 @@ func luaV_execute(L *State, ci *CallInfo) {
 			   instruction. We keep the 5.4 local 'trap' but must
 			   honour ci.trap that setTraps (lua_sethook) sets, or a
 			   mid-chunk debug.sethook never fires (db.lua hooks). */
+			if L.interrupted.Load() {
+				L.interrupted.Store(false)
+				L.SetInterruptHook()
+				trap = true
+			}
 			if ci.trap {
 				trap = true
 			}
@@ -452,7 +490,13 @@ func luaV_execute(L *State, ci *CallInfo) {
 				rc := rkVal(L, base, k, i.C)
 				slot := vmFastGet(L, upval, rc)
 				if slot != nil && !isempty(slot) {
-					L.stack[ra] = slotVal(slot)
+					if sv := slotVal(slot); !isempty(&sv) {
+						L.stack[ra] = sv
+					} else {
+						savestate(L, ci, pc)
+						luaV_finishget(L, upval, rc, ra, slot)
+						base = ci.base
+					}
 				} else {
 					savestate(L, ci, pc)
 					luaV_finishget(L, upval, rc, ra, slot)
@@ -463,7 +507,13 @@ func luaV_execute(L *State, ci *CallInfo) {
 				rc := rkVal(L, base, k, i.C)
 				slot := vmFastGet(L, rb, rc)
 				if slot != nil && !isempty(slot) {
-					L.stack[ra] = slotVal(slot)
+					if sv := slotVal(slot); !isempty(&sv) {
+						L.stack[ra] = sv
+					} else {
+						savestate(L, ci, pc)
+						luaV_finishget(L, rb, rc, ra, slot)
+						base = ci.base
+					}
 				} else {
 					savestate(L, ci, pc)
 					luaV_finishget(L, rb, rc, ra, slot)
@@ -515,7 +565,13 @@ func luaV_execute(L *State, ci *CallInfo) {
 				if ttistable(rb) {
 					slot = luaH_getstr(L, hvalue(rb), tsvalue(rc))
 					if !ttisnil(slot) {
-						L.stack[ra] = slotVal(slot)
+						if sv := slotVal(slot); !ttisnil(&sv) {
+							L.stack[ra] = sv
+						} else {
+							savestate(L, ci, pc)
+							luaV_finishget(L, rb, rc, ra, slot)
+							base = ci.base
+						}
 					} else {
 						savestate(L, ci, pc)
 						luaV_finishget(L, rb, rc, ra, slot)
@@ -815,7 +871,7 @@ func luaV_execute(L *State, ci *CallInfo) {
 				L.stack[cb+1] = L.stack[ra+1]
 				L.stack[cb] = L.stack[ra]
 				L.top = cb + 3
-				savestate(L, ci, pc)
+				ci.savedpc = pc
 				luaD_call(L, cb, i.C)
 				base = ci.base
 				L.top = ci.top
@@ -837,6 +893,7 @@ func luaV_execute(L *State, ci *CallInfo) {
 				if c == 0 {
 					c = code[pc].A
 					pc++
+					ci.savedpc = pc
 				}
 				h := hvalue(&L.stack[ra])
 				last := ((c - 1) * LFIELDS_PER_FLUSH) + n
@@ -868,6 +925,9 @@ func luaV_execute(L *State, ci *CallInfo) {
 				}
 				if b < 0 {
 					b = n
+					if ra > L.top {
+						L.top = ra
+					}
 					L.checkStack(n)
 					base = ci.base
 					ra = base + i.A
@@ -983,7 +1043,7 @@ func vmBinOp(L *State, op int, ra, rb, rc *Value) bool {
 	case OP_POW:
 		var nb, nc float64
 		if luaV_tonumber_(L, rb, &nb) && luaV_tonumber_(L, rc, &nc) {
-			setfltvalue(ra, math.Pow(nb, nc))
+			setfltvalue(ra, libmPow(nb, nc))
 			return true
 		}
 	case OP_BAND, OP_BOR, OP_BXOR, OP_SHL, OP_SHR:
@@ -1161,6 +1221,8 @@ func luaV_equalobj(L *State, t1, t2 *Value) bool {
 		return fltvalue(t1) == fltvalue(t2)
 	case LUA_VLIGHTUSERDATA:
 		return pvalue(t1) == pvalue(t2)
+	case luaVIntK:
+		return t1.i == t2.i
 	case LUA_VLCF: /* light C functions: identity */
 		return gcvalue(t1) == gcvalue(t2)
 	case LUA_VSHRSTR:
@@ -1193,7 +1255,11 @@ func luaV_equalobj(L *State, t1, t2 *Value) bool {
 	if tm == nil { /* no TM? */
 		return false /* objects are different */
 	}
-	luaT_callTMres(L, tm, t1, t2, L.top) /* call TM */
+	tmv := slotVal(tm)
+	if ttisnil(&tmv) {
+		return false
+	}
+	luaT_callTMres(L, &tmv, t1, t2, L.top) /* call TM */
 	return !isFalse(&L.stack[L.top])
 }
 

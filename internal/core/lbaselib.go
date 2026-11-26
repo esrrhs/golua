@@ -153,7 +153,7 @@ func baseToNumber(L *State) int {
 // ---------------------------------------------------------------------
 
 func baseError(L *State) int {
-	level := int(L.OptInteger(2, 1))
+	level := int(int32(L.OptInteger(2, 1)))
 	L.SetTop(1)
 	if L.Type(1) == LUA_TSTRING && level > 0 {
 		L.Where2(level) /* add extra information */
@@ -276,11 +276,12 @@ func baseCollectGarbage(L *State) int {
 	   Go still answers nil inside '__gc' (gcInFinalizer): the finalizer
 	   bridge stops the collector for the duration, and a program can see
 	   "the collector cannot be asked" the same way 5.4 surfaces it. */
+	o := L.CheckOption(1, "collect", baseGCOpts)
 	if L.g.gcInFinalizer {
 		L.PushNil()
 		return 1
 	}
-	switch L.CheckOption(1, "collect", baseGCOpts) {
+	switch o {
 	case baseGCCollect:
 		L.fullCollect()
 		L.PushInteger(0)
@@ -375,9 +376,15 @@ func baseLoadAux(L *State, err error, env int) int {
 		}
 		return 1
 	}
-	/* error (message reconstructed; C has it on stack already) */
+	/* error (preserve exact Lua error object when present, e.g. table thrown by reader) */
 	L.PushNil()
-	L.PushString(err.Error())
+	if le, ok := err.(*LuaError); ok && le.HasValue {
+		L.checkStack(1)
+		L.stack[L.top] = le.Value
+		L.top++
+	} else {
+		L.PushString(err.Error())
+	}
 	return 2
 }
 
@@ -407,7 +414,7 @@ func baseLoadFile(L *State) int {
 	if stdin { /* no file name: read the standard input */
 		var data []byte
 		if data, err = baseReadStdin(); err == nil {
-			err = L.LoadBytesMode(data, "=stdin", mode)
+			err = L.LoadBytesMode(skipFileComment(data), "=stdin", mode)
 		}
 	} else {
 		err = L.LoadFileMode(fname, mode)
@@ -460,32 +467,7 @@ func baseLoad(L *State) int {
 		L.CheckType(1, LUA_TFUNCTION)
 		L.SetTop(baseReservedSlot) /* create reserved slot */
 		more := baseLoadReader(L)
-		/* C: lua_load(generic_reader) — first byte inside protected f_parser.
-		   Go LoadStream is text-only; peek first piece (protected) to
-		   dispatch binary undump vs text stream (NOTES). */
-		var first []byte
-		top := L.top
-		if st := L.rawRunProtected(func() { first = more() }); st != LUA_OK {
-			msg := ""
-			if L.top > top {
-				msg = valueToStr(&L.stack[L.top-1])
-			}
-			L.top = top
-			return baseLoadAux(L, &LuaError{Status: st, Message: msg}, env)
-		}
-		if len(first) > 0 && first[0] == dmpSignature[0] {
-			data := append([]byte{}, first...)
-			for {
-				piece := more()
-				if piece == nil || len(piece) == 0 { /* EOZ: nil or empty */
-					break
-				}
-				data = append(data, piece...)
-			}
-			status = luaU_loadBinary(L, data, chunkname, mode)
-		} else {
-			status = L.LoadStream(first, more, chunkname, mode)
-		}
+		status = L.LoadStream(nil, more, chunkname, mode)
 	}
 	return baseLoadAux(L, status, env)
 }
@@ -505,7 +487,7 @@ func baseDoFile(L *State) int {
 	if stdin {
 		var data []byte
 		if data, err = baseReadStdin(); err == nil {
-			err = L.LoadBytes(data, "=stdin")
+			err = L.LoadBytes(skipFileComment(data), "=stdin")
 		}
 	} else {
 		err = L.LoadFile(fname)

@@ -120,7 +120,7 @@ static int l_dumpsize(lua_State *L) {
   return 2;
 }
 static int l_gcinfo(lua_State *L) {
-  int kb = lua_gc(L, LUA_GCCOUNT);
+  int kb = lua_gc(L, LUA_GCCOUNT, 0);
   lua_pushinteger(L, kb);
   return 1;
 }

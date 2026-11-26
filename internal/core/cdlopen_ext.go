@@ -24,6 +24,7 @@ package core
 import "C"
 
 import (
+	"fmt"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -110,10 +111,10 @@ func luaL_newstate() *C.lua_State { return nil }
 
 //export lua_tocfunction
 func lua_tocfunction(p *C.lua_State, idx C.int) C.lua_CFunction {
-	/* a Go function has no address to hand back, so C is told there is
-	   none; the value is still callable from Lua */
-	if stateOf(p).ToGoFunction(idxInt(idx)) == nil {
-		return nil
+	L := stateOf(p)
+	v := index2value(L, idxInt(idx))
+	if ttisCclosure(v) && clCvalue(v).cFuncPtr != nil {
+		return C.lua_CFunction(clCvalue(v).cFuncPtr)
 	}
 	return nil
 }
@@ -202,18 +203,27 @@ func lua_pcallk(p *C.lua_State, nargs, nresults, msgh C.int, ctx C.lua_KContext,
 		   the C function calls the continuation itself with the status
 		   this returns. */
 		ci := L.ci
+		if int(nresults) > int(nargs)+1 {
+			L.checkStack(int(nresults) - (int(nargs) + 1))
+		}
 		funcIdx := L.top - (int(nargs) + 1)
 		var ef int
 		if msgh != 0 {
-			ef = L.indexToAbs(int(msgh))
+			ef = L.indexToStack(int(msgh))
+			if ef <= L.ci.funcIdx || ef >= L.top {
+				panic("invalid stack index for error handler")
+			}
 		}
 		ci.cK = unsafe.Pointer(k)
 		ci.cCtx = int64(ctx)
 		ci.oldErrFunc = L.errfunc
 		L.errfunc = ef
+		setoah(&ci.callstatus, L.allowhook)
+		ci.callstatus |= CIST_YPCALL
 		ci.ypcall = true
 		status := LUA_OK
 		n0 := L.nYields
+		savedLocal := L.nCcalls - L.baseCcalls
 		func() {
 			L.errorJmp++ /* C: resume's errorJmp covers this unprotected call */
 			defer func() {
@@ -222,15 +232,33 @@ func lua_pcallk(p *C.lua_State, nargs, nresults, msgh C.int, ctx C.lua_KContext,
 				if r == nil {
 					return
 				}
-				e, ok := r.(*luaError)
-				if !ok {
-					panic(r) /* not a Lua error: let it out */
+				switch x := r.(type) {
+				case *yieldAbort, *migrateAbort, *closeSignal:
+					panic(x)
+				case *luaError:
+					L.nCcalls = L.baseCcalls + savedLocal
+					status = x.status
+					if L.top >= len(L.stack) {
+						L.reallocStack(len(L.stack) + EXTRA_STACK)
+					}
+					L.stack[L.top] = x.value
+					L.top++
+				default:
+					L.nCcalls = L.baseCcalls + savedLocal
+					status = LUA_ERRRUN
+					if L.top >= len(L.stack) {
+						L.reallocStack(len(L.stack) + EXTRA_STACK)
+					}
+					var v Value
+					setsvalue(&v, luaS_newlstr(L, fmt.Sprintf("%v", r)))
+					L.stack[L.top] = v
+					L.top++
 				}
-				status = e.status
 			}()
 			luaD_call(L, funcIdx, int(nresults))
 		}()
 		ci.ypcall = false
+		ci.callstatus &^= CIST_YPCALL
 		L.errfunc = ci.oldErrFunc
 		if status == LUA_OK && L.nYields != n0 {
 			/* C's finishpcallk: the call was interrupted by a yield,
@@ -242,12 +270,15 @@ func lua_pcallk(p *C.lua_State, nargs, nresults, msgh C.int, ctx C.lua_KContext,
 			/* ldo.c finishpcall: unwind to this frame, close upvalues,
 			   leave the error object where results would have been. */
 			L.ci = ci
+			L.allowhook = getoah(ci.callstatus)
+			L.nny = 0
 			luaF_close(L, funcIdx)
 			luaD_seterrorobj(L, status, funcIdx)
 			L.shrinkStack()
 		} else {
 			ci.cK = nil /* the call did not yield */
 		}
+		adjustresults(L, int(nresults))
 		return C.int(status)
 	}
 	return C.int(L.PCall(int(nargs), int(nresults), int(msgh)))
@@ -256,36 +287,21 @@ func lua_pcallk(p *C.lua_State, nargs, nresults, msgh C.int, ctx C.lua_KContext,
 //export lua_yieldk
 func lua_yieldk(p *C.lua_State, nresults C.int, ctx C.lua_KContext, k C.lua_KFunction) C.int {
 	L := stateOf(p)
-	/* C's lua_yieldk: 'k' is saved on the frame that is yielding, so
-	   that the resume calls it instead of handing the resume arguments
-	   back to the C function. */
 	if k != nil {
 		L.ci.cK = unsafe.Pointer(k)
 		L.ci.cCtx = int64(ctx)
 	} else {
 		L.ci.cK = nil
 	}
-	/* Park only when the yield will actually wait. A failing Yield
-	   (main thread, or across a C-call boundary) must not drop depth
-	   and flush frees while the outer C frame is still live. */
-	if !L.isMain && L.co != nil && yieldable(L) {
-		cgoPark()
-		defer cgoUnpark()
-	}
-	/* When there is no continuation, this is the number of values the
-	   resumer passed to 'coroutine.resume' and they are already on the
-	   stack: the results of the yield.  With one, it is what the
-	   continuation left there. */
+	/* (*State).Yield parks cgo depth via yieldParkHook only after passing
+	   all yieldability checks. */
 	return C.int(L.Yield(int(nresults)))
 }
 
 //export lua_yield
 func lua_yield(p *C.lua_State, nresults C.int) C.int {
 	L := stateOf(p)
-	if !L.isMain && L.co != nil && yieldable(L) {
-		cgoPark()
-		defer cgoUnpark()
-	}
+	L.ci.cK = nil
 	return C.int(L.Yield(int(nresults)))
 }
 
@@ -294,10 +310,7 @@ func init() {
 	callContinuation = func(L *State, ci *CallInfo, status int) int {
 		k := C.lua_KFunction(ci.cK)
 		p := L.statePtr()
-		cgoEnter()
-		slot := *(*uintptr)(unsafe.Pointer(p)) & stateCacheMask
-		prev := stateActiveCache[slot].Load()
-		stateActiveCache[slot].Store(L)
+		slot, prev := cgoEnterState(L, p)
 		defer cgoLeaveFunc(L, slot, prev)
 		return int(C.cdl_call_kfunction(k, p, C.int(status),
 			C.lua_KContext(ci.cCtx)))
@@ -326,16 +339,7 @@ func lua_resume(p *C.lua_State, from *C.lua_State, nargs C.int) C.int {
 
 //export lua_status
 func lua_status(p *C.lua_State) C.int {
-	L := stateOf(p)
-	/* A thread that has never been resumed is LUA_YIELD here, which is
-	   what makes coroutine.status call it "suspended" -- the same thing
-	   PUC-Lua calls it -- but C's lua_status answers LUA_OK for it, and
-	   so does lua_resetthread. An extension that asks can tell a new
-	   thread from a suspended one, so it has to be able to. */
-	if L.status == LUA_YIELD && !L.started {
-		return C.int(LUA_OK)
-	}
-	return C.int(L.Status())
+	return C.int(stateOf(p).Status())
 }
 
 //export lua_isyieldable
@@ -373,31 +377,37 @@ func lua_dump(p *C.lua_State, writer C.lua_Writer, data unsafe.Pointer, strip C.
 //export lua_sethook
 func lua_sethook(p *C.lua_State, f C.lua_Hook, mask, count C.int) {
 	L := stateOf(p)
-	if f == nil {
+	if f == nil || mask == 0 {
+		L.cHook = nil
 		L.SetHook(nil, int(mask), int(count))
 		return
 	}
 	L.SetHook(func(L *State, ar *dbAr) {
-		/* the hook is called with a debug record C can read: ours is
-		   filled in from the activation record and copied out. cAr is
-		   Go memory, so it has to stay live for the whole call. */
 		var cAr C.lua_Debug
+		putAr(&cAr, ar)
 		fillDebug(&cAr, ar)
 		p := L.statePtr()
-		cgoEnter()
-		slot := *(*uintptr)(unsafe.Pointer(p)) & stateCacheMask
-		prev := stateActiveCache[slot].Load()
-		stateActiveCache[slot].Store(L)
+		slot, prev := cgoEnterState(L, p)
 		defer func() {
+			cgoArMu.Lock()
+			delete(cgoArs, uintptr(unsafe.Pointer(&cAr)))
+			cgoArMu.Unlock()
 			cgoLeaveFunc(L, slot, prev)
 			runtime.KeepAlive(&cAr)
 		}()
 		C.cdl_call_hook(f, p, &cAr)
 	}, int(mask), int(count))
+	L.cHook = unsafe.Pointer(f)
 }
 
 //export lua_gethook
-func lua_gethook(p *C.lua_State) C.lua_Hook { return nil }
+func lua_gethook(p *C.lua_State) C.lua_Hook {
+	L := stateOf(p)
+	if !L.hookExternal || L.cHook == nil {
+		return nil
+	}
+	return C.lua_Hook(L.cHook)
+}
 
 //export lua_gethookmask
 func lua_gethookmask(p *C.lua_State) C.int { return C.int(stateOf(p).GetHookMask()) }
@@ -438,7 +448,11 @@ func fillDebug(c *C.lua_Debug, ar *dbAr) {
 		return
 	}
 	c.event = C.int(ar.event)
-	c.name = keepCStr(ar.name)
+	if ar.namewhat == "" {
+		c.name = nil
+	} else {
+		c.name = keepCStr(ar.name)
+	}
 	c.namewhat = keepCStr(ar.namewhat)
 	c.what = keepCStr(ar.what)
 	c.source = keepCStr(ar.source)
@@ -490,14 +504,20 @@ func lua_getstack(p *C.lua_State, level C.int, ar *C.lua_Debug) C.int {
 
 //export lua_getinfo
 func lua_getinfo(p *C.lua_State, what *C.char, ar *C.lua_Debug) C.int {
-	if ar == nil {
+	if ar == nil || what == nil {
 		return 0
 	}
+	w := C.GoString(what)
 	db := getAr(ar)
+	var localDB dbAr
 	if db == nil {
-		return 0
+		if len(w) > 0 && w[0] == '>' {
+			db = &localDB
+		} else {
+			return 0
+		}
 	}
-	if !dbGetInfo(stateOf(p), C.GoString(what), db) {
+	if !dbGetInfo(stateOf(p), w, db) {
 		return 0
 	}
 	fillDebug(ar, db)
@@ -506,12 +526,23 @@ func lua_getinfo(p *C.lua_State, what *C.char, ar *C.lua_Debug) C.int {
 
 //export lua_getlocal
 func lua_getlocal(p *C.lua_State, ar *C.lua_Debug, n C.int) *C.char {
+	L := stateOf(p)
+	if ar == nil {
+		name := L.GetLocal(nil, int(n))
+		if name == "" {
+			return nil
+		}
+		return keepCStr(name)
+	}
 	db := getAr(ar)
 	if db == nil {
 		return nil
 	}
 	/* dbGetLocal pushes the value and answers its name */
-	name := dbGetLocal(stateOf(p), db, int(n))
+	name := dbGetLocal(L, db, int(n))
+	if name == "" {
+		return nil
+	}
 	return keepCStr(name)
 }
 
@@ -521,7 +552,11 @@ func lua_setlocal(p *C.lua_State, ar *C.lua_Debug, n C.int) *C.char {
 	if db == nil {
 		return nil
 	}
-	return keepCStr(dbSetLocal(stateOf(p), db, int(n)))
+	name := dbSetLocal(stateOf(p), db, int(n))
+	if name == "" {
+		return nil
+	}
+	return keepCStr(name)
 }
 
 //export lua_upvalueid
@@ -546,6 +581,7 @@ func lua_upvaluejoin(p *C.lua_State, fidx1, n1, fidx2, n2 C.int) {
 
 //export luaL_checkoption
 func luaL_checkoption(p *C.lua_State, arg C.int, def *C.char, lst **C.char) C.int {
+	L := stateOf(p)
 	var list []string
 	if lst != nil {
 		/* the list is NULL-terminated, as in C */
@@ -557,11 +593,19 @@ func luaL_checkoption(p *C.lua_State, arg C.int, def *C.char, lst **C.char) C.in
 			list = append(list, C.GoString(*entry))
 		}
 	}
-	d := ""
+	var name string
 	if def != nil {
-		d = C.GoString(def)
+		name = L.OptString(int(arg), C.GoString(def))
+	} else {
+		name = L.CheckString(int(arg))
 	}
-	return C.int(stateOf(p).CheckOption(int(arg), d, list))
+	cname := luaCStr(name)
+	for i, s := range list {
+		if s == cname {
+			return C.int(i)
+		}
+	}
+	return C.int(L.ArgError(int(arg), fmt.Sprintf("invalid option '%s'", cname)))
 }
 
 //export luaL_checkudata
@@ -610,15 +654,22 @@ func luaL_getmetatable(p *C.lua_State, tname *C.char) {
 //export luaL_loadfilex
 func luaL_loadfilex(p *C.lua_State, filename, mode *C.char) C.int {
 	L := stateOf(p)
-	/* A NULL mode is "bt", the same default as luaL_loadfile in C.
-	   An empty string is a mode the caller really passed, and it
-	   matches nothing. */
 	m := "bt"
 	if mode != nil {
 		m = C.GoString(mode)
 	}
-	err := L.LoadFileMode(C.GoString(filename), m)
-	return C.int(cdlStatus(err))
+	var err error
+	if filename == nil {
+		var data []byte
+		if data, err = baseReadStdin(); err == nil {
+			err = L.LoadBytesMode(skipFileComment(data), "=stdin", m)
+		} else {
+			err = &LuaError{Status: LUA_ERRFILE, Message: ioFileError("read", "stdin", err)}
+		}
+	} else {
+		err = L.LoadFileMode(C.GoString(filename), m)
+	}
+	return C.int(cdlLoadStatus(L, err))
 }
 
 //export luaL_loadfile
@@ -628,42 +679,81 @@ func luaL_loadfile(p *C.lua_State, filename *C.char) C.int {
 
 //export luaL_fileresult
 func luaL_fileresult(p *C.lua_State, stat C.int, fname *C.char) C.int {
+	en := int(C.cdl_get_errno())
 	L := stateOf(p)
 	if stat != 0 {
 		L.PushBoolean(true)
 		return 1
 	}
-	/* errno is not carried across the boundary, so the message is what
-	   the port's file layer said, or 'fname: unknown error' */
 	L.PushNil()
-	L.PushString(C.GoString(fname) + ": " + "unknown error")
-	L.PushInteger(0)
+	errStr := "unknown error"
+	if en != 0 {
+		if cs := C.cdl_strerror(C.int(en)); cs != nil {
+			errStr = C.GoString(cs)
+		}
+	}
+	if fname != nil {
+		L.PushString(C.GoString(fname) + ": " + errStr)
+	} else {
+		L.PushString(errStr)
+	}
+	L.PushInteger(int64(en))
 	return 3
 }
 
 //export luaL_execresult
 func luaL_execresult(p *C.lua_State, stat C.int) C.int {
 	L := stateOf(p)
-	/* there is no waitpid status to decode, so the answer is the
-	   outcome of 'io.close' on a popen handle: true, or nil plus why */
-	L.PushBoolean(stat != 0)
-	return 1
+	var code C.int
+	kind := int(C.cdl_decode_waitstatus(stat, &code))
+	what := "exit"
+	if kind == 2 {
+		what = "signal"
+	}
+	if kind == 0 {
+		L.PushBoolean(true)
+	} else {
+		L.PushNil()
+	}
+	L.PushString(what)
+	L.PushInteger(int64(code))
+	return 3
 }
 
 //export luaL_gsub
 func luaL_gsub(p *C.lua_State, s, patt, repl *C.char) *C.char {
 	L := stateOf(p)
-	L.GetGlobal("string")
-	L.GetField(-1, "gsub")
-	L.PushString(C.GoString(s))
-	L.PushString(C.GoString(patt))
-	L.PushString(C.GoString(repl))
-	L.Call(3, 1)
-	/* PUC-Lua's luaL_gsub leaves the result on the stack -- it is
-	   luaL_addgsub into a buffer followed by luaL_pushresult -- and
-	   answers a pointer into it. */
-	L.Remove(-2) /* the 'string' table is under the result */
+	L.GSub(C.GoString(s), C.GoString(patt), C.GoString(repl))
 	return lua_tolstring(p, -1, nil)
+}
+
+//export luaL_openlib
+func luaL_openlib(p *C.lua_State, libname *C.char, l *C.luaL_Reg, nup C.int) {
+	L := stateOf(p)
+	if libname != nil {
+		name := C.GoString(libname)
+		L.GetSubTable(LUA_REGISTRYINDEX, pkLoadedTable)
+		L.GetField(-1, name)
+		if !L.IsTable(-1) {
+			L.Pop(1)
+			L.PushGlobalTable()
+			if L.GetField(-1, name) != LUA_TTABLE {
+				L.Pop(2)
+				L.NewTable()
+				L.PushGlobalTable()
+				L.PushValue(-2)
+				L.SetField(-2, name)
+				L.Pop(1)
+			} else {
+				L.Remove(-2)
+			}
+			L.PushValue(-1)
+			L.SetField(-3, name)
+		}
+		L.Remove(-2)
+		L.Insert(-(int(nup) + 1))
+	}
+	luaL_setfuncs(p, l, nup)
 }
 
 //export luaL_openlibs
@@ -696,6 +786,9 @@ func luaopen_string(p *C.lua_State) C.int { return C.int(OpenString(stateOf(p)))
 //export luaopen_utf8
 func luaopen_utf8(p *C.lua_State) C.int { return C.int(OpenUTF8(stateOf(p))) }
 
+//export luaopen_bit32
+func luaopen_bit32(p *C.lua_State) C.int { return C.int(OpenBit32(stateOf(p))) }
+
 //export luaopen_math
 func luaopen_math(p *C.lua_State) C.int { return C.int(OpenMath(stateOf(p))) }
 
@@ -724,11 +817,27 @@ func cdl_pushlstring_cb(p *C.lua_State, s *C.char, n C.size_t) *C.char {
 //export cdl_error_prepare_cb
 func cdl_error_prepare_cb(p *C.lua_State, s *C.char) {
 	L := stateOf(p)
-	/* luaL_error is 'luaL_where(1)' plus the message, concatenated.
-	   The throw is a separate call so C can free a heap message first:
-	   L.Error panics and never returns to the free. */
 	L.Where2(1)
 	L.PushString(C.GoString(s))
+	L.Concat(2)
+}
+
+//export cdl_error_prepare_len_cb
+func cdl_error_prepare_len_cb(p *C.lua_State, s *C.char, n C.size_t) {
+	L := stateOf(p)
+	L.Where2(1)
+	L.PushString(C.GoStringN(s, C.int(n)))
+	L.Concat(2)
+}
+
+//export cdl_error_badopt_cb
+func cdl_error_badopt_cb(p *C.lua_State, opt C.int) {
+	L := stateOf(p)
+	L.Where2(1)
+	ts := pushfString(L, "invalid option '%%%c' to 'lua_pushfstring'", int(opt))
+	L.checkStack(1)
+	setsvalue(&L.stack[L.top], ts)
+	L.top++
 	L.Concat(2)
 }
 
@@ -745,9 +854,21 @@ func cdl_runerror_cb(p *C.lua_State, s *C.char) C.int {
 	return 0
 }
 
+//export cdl_badopt_cb
+func cdl_badopt_cb(p *C.lua_State, opt C.int) C.int {
+	luaG_runerror(stateOf(p), "invalid option '%%%c' to 'lua_pushfstring'", int(opt))
+	return 0
+}
+
 //export cdl_gc_cb
 func cdl_gc_cb(p *C.lua_State, what, a1, a2, a3 C.int) C.int {
 	L := stateOf(p)
+	if L.g.gcInFinalizer {
+		if what == luaGCIsRunning {
+			return 0
+		}
+		return -1
+	}
 	switch what {
 	case luaGCStop:
 		L.g.gcStopped = true
@@ -840,21 +961,11 @@ func lua_setupvalue(p *C.lua_State, funcindex, n C.int) *C.char {
 
 //export luaL_addgsub
 func luaL_addgsub(b *C.luaL_Buffer, s, patt, repl *C.char) {
-	buf := bufOf(b)
+	buf := bufEnter(b)
 	if buf == nil {
 		return
 	}
-	/* lauxlib.c does this with 'string.gsub' on the buffer's own state,
-	   which is the one the buffer was made with */
-	L := stateOf(C.cdl_buf_L(b))
-	L.GetGlobal("string")
-	L.GetField(-1, "gsub")
-	L.PushString(C.GoString(s))
-	L.PushString(C.GoString(patt))
-	L.PushString(C.GoString(repl))
-	L.Call(3, 1)
-	L.Remove(-2) /* the 'string' table */
-	bufEnter(b).AddValue()
+	buf.AddGSub(C.GoString(s), C.GoString(patt), C.GoString(repl))
 	bufLeave(b, buf)
 }
 

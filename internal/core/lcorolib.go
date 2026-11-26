@@ -66,21 +66,13 @@ func coAuxResume(L *State, co *State, narg int) int {
 	/* error: C always lua_xmove(co, L, 1). FLAG panic/recover: salvage
 	   when Resume left no object (no luaD_seterrorobj). */
 	if co.GetTop() > 0 {
-		L.XMove(co, 1) /* move error message */
+		L.XMove(co, 1) /* move error message (may legitimately be nil) */
 	} else if co.co != nil && len(co.co.vals) > 0 {
 		L.checkStack(1)
 		L.stack[L.top] = co.co.vals[0]
 		L.top++
 	} else {
 		L.PushString("cannot resume dead coroutine")
-	}
-	if ttisnil(&L.stack[L.top-1]) {
-		/* ldo.go's luaD_throw panics without carrying the error object,
-		   so the message may be nil here while still sitting on the
-		   coroutine stack. C's lua_resume uses luaD_seterrorobj. */
-		if co.top > 0 {
-			L.stack[L.top-1] = co.stack[co.top-1]
-		}
 	}
 	return -1 /* error flag */
 }
@@ -119,10 +111,8 @@ func coCreate(L *State) int {
 	L.CheckType(1, LUA_TFUNCTION)
 	co := L.NewThread() /* pushes the new thread on L */
 	L.PushValue(1)      /* move function to top */
-	/* FLAG (goroutine / coRun): body in slot 0; survive reset. C only xmoves. */
-	co.top = 0
-	co.XMove(L, 1) /* move function from L to co */
-	co.prevFunc = co.stack[0]
+	co.XMove(L, 1)      /* move function from L to co (at slot 1, GetTop==1) */
+	co.prevFunc = co.stack[co.top-1]
 	return 1
 }
 

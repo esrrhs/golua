@@ -17,5 +17,5 @@ import "C"
 // Still goes through runtime.cgocall; kept for A/B against cgo wrappers.
 func callCFunction(f unsafe.Pointer, p *C.lua_State) int {
 	r1, _, _ := purego.SyscallN(uintptr(f), uintptr(unsafe.Pointer(p)))
-	return int(r1)
+	return int(int32(r1))
 }

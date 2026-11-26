@@ -673,7 +673,10 @@ func printResults() {
 	L.GetGlobal("print")
 	L.Insert(1)
 	if L.PCall(n, 0, 0) != lua.LUA_OK {
-		msg, _ := L.ToString(-1)
+		msg, ok := L.ToString(-1)
+		if !ok {
+			msg = "(null)"
+		}
 		/* l_message(progname, ...): progname is NULL in REPL */
 		if progName == "" {
 			fmt.Fprintf(os.Stderr, "error calling 'print' (%s)\n", msg)

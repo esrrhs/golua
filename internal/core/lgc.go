@@ -58,10 +58,15 @@ var (
 	gcWatchNextPrune = gcWatchPruneMin
 )
 
+type gcThrEntry struct {
+	w weak.Pointer[State]
+	g *globalState
+}
+
 // gcThrs is every thread of every state, held weakly. See gcClearStacks.
 var (
 	gcThrMu        sync.Mutex
-	gcThrs         []weak.Pointer[State]
+	gcThrs         []gcThrEntry
 	gcThrNextPrune = gcThrPruneMin
 )
 
@@ -71,7 +76,7 @@ func gcTrackThread(L *State) {
 	if len(gcThrs) >= gcThrNextPrune {
 		keep := gcThrs[:0]
 		for i := range gcThrs {
-			p := *(*unsafe.Pointer)(unsafe.Pointer(&gcThrs[i]))
+			p := *(*unsafe.Pointer)(unsafe.Pointer(&gcThrs[i].w))
 			if !weakPtrDead(p) {
 				keep = append(keep, gcThrs[i])
 			}
@@ -79,7 +84,7 @@ func gcTrackThread(L *State) {
 		gcThrs = keep
 		gcThrNextPrune = len(gcThrs)*2 + gcThrPruneMin
 	}
-	gcThrs = append(gcThrs, weak.Make(L))
+	gcThrs = append(gcThrs, gcThrEntry{w: weak.Make(L), g: L.g})
 	gcThrMu.Unlock()
 }
 
@@ -100,6 +105,265 @@ func gcTrackWatch(w weakRef) {
 	gcWatchMu.Unlock()
 }
 
+func setRegBit(m *[4]uint64, r int) {
+	if r >= 0 && r < 256 {
+		m[r>>6] |= 1 << uint(r&63)
+	}
+}
+
+func setRegRange(m *[4]uint64, lo, hi int) {
+	if lo < 0 {
+		lo = 0
+	}
+	if hi > 256 {
+		hi = 256
+	}
+	for r := lo; r < hi; r++ {
+		m[r>>6] |= 1 << uint(r&63)
+	}
+}
+
+func hasRegBit(m *[4]uint64, r int) bool {
+	if r < 0 || r >= 256 {
+		return true
+	}
+	return m[r>>6]&(1<<uint(r&63)) != 0
+}
+
+// ensureProtoLiveness computes exact backward register liveness bitmasks
+// (liveIn[pc] and liveOut[pc]) over p.code once per Proto.
+func ensureProtoLiveness(p *Proto) {
+	n := len(p.code)
+	if n == 0 || len(p.liveIn) == n {
+		return
+	}
+	maxReg := int(p.maxstacksize)
+	if maxReg <= 0 || maxReg > 256 {
+		maxReg = 256
+	}
+	uses := make([][4]uint64, n)
+	defs := make([][4]uint64, n)
+	succ1 := make([]int, n)
+	succ2 := make([]int, n)
+	for i := range succ1 {
+		succ1[i] = -1
+		succ2[i] = -1
+	}
+	addSucc := func(pc, target int) {
+		if target < 0 || target >= n {
+			return
+		}
+		if succ1[pc] < 0 {
+			succ1[pc] = target
+		} else if succ1[pc] != target {
+			succ2[pc] = target
+		}
+	}
+	for k := 0; k < n; k++ {
+		ins := p.code[k]
+		u := &uses[k]
+		d := &defs[k]
+		switch ins.Op {
+		case OP_MOVE, OP_UNM, OP_BNOT, OP_NOT, OP_LEN:
+			setRegBit(d, ins.A)
+			setRegBit(u, ins.B)
+			addSucc(k, k+1)
+		case OP_LOADK, OP_GETUPVAL, OP_NEWTABLE, OP_CLOSURE:
+			setRegBit(d, ins.A)
+			addSucc(k, k+1)
+		case OP_LOADKX:
+			setRegBit(d, ins.A)
+			addSucc(k, k+2)
+		case OP_LOADBOOL:
+			setRegBit(d, ins.A)
+			if ins.C != 0 {
+				addSucc(k, k+2)
+			} else {
+				addSucc(k, k+1)
+			}
+		case OP_LOADNIL:
+			setRegRange(d, ins.A, ins.A+ins.B+1)
+			addSucc(k, k+1)
+		case OP_GETTABUP:
+			setRegBit(d, ins.A)
+			if !ISK(ins.C) {
+				setRegBit(u, ins.C)
+			}
+			addSucc(k, k+1)
+		case OP_GETTABLE:
+			setRegBit(d, ins.A)
+			setRegBit(u, ins.B)
+			if !ISK(ins.C) {
+				setRegBit(u, ins.C)
+			}
+			addSucc(k, k+1)
+		case OP_SETTABUP:
+			if !ISK(ins.B) {
+				setRegBit(u, ins.B)
+			}
+			if !ISK(ins.C) {
+				setRegBit(u, ins.C)
+			}
+			addSucc(k, k+1)
+		case OP_SETUPVAL:
+			setRegBit(u, ins.A)
+			addSucc(k, k+1)
+		case OP_SETTABLE:
+			setRegBit(u, ins.A)
+			if !ISK(ins.B) {
+				setRegBit(u, ins.B)
+			}
+			if !ISK(ins.C) {
+				setRegBit(u, ins.C)
+			}
+			addSucc(k, k+1)
+		case OP_SELF:
+			setRegBit(d, ins.A)
+			setRegBit(d, ins.A+1)
+			setRegBit(u, ins.B)
+			if !ISK(ins.C) {
+				setRegBit(u, ins.C)
+			}
+			addSucc(k, k+1)
+		case OP_ADD, OP_SUB, OP_MUL, OP_MOD, OP_POW, OP_DIV, OP_IDIV,
+			OP_BAND, OP_BOR, OP_BXOR, OP_SHL, OP_SHR:
+			setRegBit(d, ins.A)
+			if !ISK(ins.B) {
+				setRegBit(u, ins.B)
+			}
+			if !ISK(ins.C) {
+				setRegBit(u, ins.C)
+			}
+			addSucc(k, k+1)
+		case OP_CONCAT:
+			setRegBit(d, ins.A)
+			setRegRange(u, ins.B, ins.C+1)
+			addSucc(k, k+1)
+		case OP_JMP:
+			addSucc(k, k+1+sBx(ins.B))
+		case OP_EQ, OP_LT, OP_LE:
+			if !ISK(ins.B) {
+				setRegBit(u, ins.B)
+			}
+			if !ISK(ins.C) {
+				setRegBit(u, ins.C)
+			}
+			addSucc(k, k+2)
+			if k+1 < n && p.code[k+1].Op == OP_JMP {
+				addSucc(k, k+2+sBx(p.code[k+1].B))
+			} else {
+				addSucc(k, k+1)
+			}
+		case OP_TEST:
+			setRegBit(u, ins.A)
+			addSucc(k, k+2)
+			if k+1 < n && p.code[k+1].Op == OP_JMP {
+				addSucc(k, k+2+sBx(p.code[k+1].B))
+			} else {
+				addSucc(k, k+1)
+			}
+		case OP_TESTSET:
+			setRegBit(u, ins.B)
+			addSucc(k, k+2)
+			if k+1 < n && p.code[k+1].Op == OP_JMP {
+				addSucc(k, k+2+sBx(p.code[k+1].B))
+			} else {
+				addSucc(k, k+1)
+			}
+		case OP_CALL:
+			if ins.C == 0 {
+				setRegRange(d, ins.A, maxReg)
+			} else {
+				setRegRange(d, ins.A, ins.A+ins.C-1)
+			}
+			if ins.B == 0 {
+				setRegRange(u, ins.A, maxReg)
+			} else {
+				setRegRange(u, ins.A, ins.A+ins.B)
+			}
+			addSucc(k, k+1)
+		case OP_TAILCALL:
+			setRegRange(d, ins.A, maxReg)
+			if ins.B == 0 {
+				setRegRange(u, ins.A, maxReg)
+			} else {
+				setRegRange(u, ins.A, ins.A+ins.B)
+			}
+			addSucc(k, k+1) /* C tailcall falls through to OP_RETURN */
+		case OP_RETURN:
+			if ins.B == 0 {
+				setRegRange(u, ins.A, maxReg)
+			} else if ins.B > 1 {
+				setRegRange(u, ins.A, ins.A+ins.B-1)
+			}
+		case OP_FORLOOP:
+			setRegRange(u, ins.A, ins.A+3)
+			addSucc(k, k+1)
+			addSucc(k, k+1+sBx(ins.B))
+		case OP_FORPREP:
+			setRegRange(u, ins.A, ins.A+3)
+			addSucc(k, k+1+sBx(ins.B))
+		case OP_TFORCALL:
+			setRegRange(d, ins.A+3, ins.A+3+ins.C)
+			setRegRange(u, ins.A, ins.A+3)
+			addSucc(k, k+1)
+		case OP_TFORLOOP:
+			setRegBit(u, ins.A+1)
+			addSucc(k, k+1)
+			addSucc(k, k+1+sBx(ins.B))
+		case OP_SETLIST:
+			setRegBit(u, ins.A)
+			if ins.B == 0 {
+				setRegRange(u, ins.A+1, maxReg)
+			} else {
+				setRegRange(u, ins.A+1, ins.A+ins.B+1)
+			}
+			if ins.C == 0 {
+				addSucc(k, k+2)
+			} else {
+				addSucc(k, k+1)
+			}
+		case OP_VARARG:
+			if ins.B == 0 {
+				setRegRange(d, ins.A, maxReg)
+			} else {
+				setRegRange(d, ins.A, ins.A+ins.B-1)
+			}
+			addSucc(k, k+1)
+		default:
+			addSucc(k, k+1)
+		}
+	}
+	liveIn := make([][4]uint64, n)
+	liveOut := make([][4]uint64, n)
+	for changed := true; changed; {
+		changed = false
+		for k := n - 1; k >= 0; k-- {
+			var out [4]uint64
+			if s := succ1[k]; s >= 0 {
+				out = liveIn[s]
+			}
+			if s := succ2[k]; s >= 0 {
+				out[0] |= liveIn[s][0]
+				out[1] |= liveIn[s][1]
+				out[2] |= liveIn[s][2]
+				out[3] |= liveIn[s][3]
+			}
+			liveOut[k] = out
+			var in [4]uint64
+			for w := 0; w < 4; w++ {
+				in[w] = (out[w] &^ defs[k][w]) | uses[k][w]
+			}
+			if in != liveIn[k] {
+				liveIn[k] = in
+				changed = true
+			}
+		}
+	}
+	p.liveIn = liveIn
+	p.liveOut = liveOut
+}
+
 // gcClearStacks empties the stack slots above the active frame of every
 // thread so stale values cannot pin unreachable objects on the Go heap.
 // gcClearThreadStack clears dead stack slots on a single thread.
@@ -113,6 +377,9 @@ func (th *State) gcClearThreadStack() {
 		curCallee := callee
 		callee = ci
 		if !isLua(ci) {
+			continue
+		}
+		if ci.callstatus&CIST_HOOKED != 0 {
 			continue
 		}
 		base := ci.base
@@ -137,96 +404,33 @@ func (th *State) gcClearThreadStack() {
 		if len(cl.p.locvars) == 0 && int(cl.p.maxstacksize) > 0 {
 			used = base + int(cl.p.maxstacksize)
 		}
+		ensureProtoLiveness(cl.p)
 		op := cl.p.code[pc].Op
-		if ci == th.ci && op == OP_NEWTABLE {
-			ra := base + cl.p.code[pc].A
-			if ra <= used {
-				hasTemp := false
-				if pc > 0 {
-					iop := cl.p.code[pc-1].Op
-					if testAMode(iop) && iop != OP_FORLOOP && iop != OP_FORPREP && iop != OP_TFORLOOP && base+cl.p.code[pc-1].A >= used {
-						hasTemp = true
-					}
-				}
-				if !hasTemp {
-					end := used
-					if ra+1 > end {
-						end = ra + 1
-					}
-					if end < lim {
-						lim = end
-					}
-				}
+		var mask [4]uint64
+		if curCallee == nil || op == OP_CALL {
+			mask = cl.p.liveOut[pc]
+			if curCallee == nil && testAMode(op) {
+				setRegBit(&mask, cl.p.code[pc].A)
 			}
-		} else if curCallee == nil {
-			/* Active Lua frame at a non-NEWTABLE instruction: clear any
-			   dead slots above max(used, highest temporary in current insn). */
-			hasTemp := false
-			if pc > 0 {
-				iop := cl.p.code[pc-1].Op
-				if testAMode(iop) && iop != OP_FORLOOP && iop != OP_FORPREP && iop != OP_TFORLOOP && base+cl.p.code[pc-1].A >= used {
-					hasTemp = true
-				}
+		} else {
+			mask = cl.p.liveIn[pc]
+			if testAMode(op) {
+				setRegBit(&mask, cl.p.code[pc].A)
 			}
-			if !hasTemp {
-				end := used
-				if ra := base + cl.p.code[pc].A; ra+1 > end {
-					end = ra + 1
-				}
-				if op == OP_CONCAT {
-					if rb := base + cl.p.code[pc].C; rb+1 > end {
-						end = rb + 1
-					}
-				}
-				if end <= used+1 && end < lim {
-					lim = end
-				}
+		}
+		/* Protect any open upvalue slot on this thread. */
+		for _, uv := range th.openupval {
+			if uv != nil && uv.open && uv.idx >= base && uv.idx < ci.top {
+				setRegBit(&mask, uv.idx-base)
 			}
-		} else if (op == OP_CALL || op == OP_TFORCALL) && curCallee != nil {
-			callRa := base + cl.p.code[pc].A
-			if callRa == curCallee.funcIdx && pc > 0 {
-				/* If the instruction immediately preceding this CALL loaded the
-				   callee into callRa (e.g. OP_GETTABUP callRa, _ENV, "collectgarbage"
-				   with 0 arguments), or loaded the sole argument into callRa+1 and
-				   the instruction before that loaded callRa, then callRa is the
-				   outermost expression in the statement and slots [used, callRa)
-				   are dead temporaries from earlier statements. */
-				prev := cl.p.code[pc-1]
-				isOuter := false
-				if testAMode(prev.Op) && base+prev.A == callRa {
-					isOuter = true
-				} else if pc >= 2 && testAMode(prev.Op) && base+prev.A == callRa+1 {
-					prev2 := cl.p.code[pc-2]
-					if testAMode(prev2.Op) && base+prev2.A == callRa {
-						isOuter = true
-					}
-				}
-				if isOuter && callRa == used+1 && pc >= 2 {
-					/* Only clear slot `used` if it was just left over from a 0-result
-					   OP_CALL (e.g. setmetatable(o, mt) where C==1). */
-					k := pc - 2
-					if base+prev.A == callRa+1 && pc >= 3 {
-						k = pc - 3
-					}
-					if k >= 0 && cl.p.code[k].Op == OP_CALL && cl.p.code[k].C == 1 && base+cl.p.code[k].A == used {
-						setnilvalue(&th.stack[used])
-					}
-				}
-			}
-		} else if curCallee != nil && ci.callstatus&CIST_HOOKED == 0 {
-			end := used
-			if ra := base + cl.p.code[pc].A; ra+1 > end {
-				end = ra + 1
-			}
-			if op == OP_CONCAT {
-				if rb := base + cl.p.code[pc].C; rb+1 > end {
-					end = rb + 1
-				}
-			}
-			if end <= used+1 {
-				for j := end; j < curCallee.funcIdx; j++ {
-					setnilvalue(&th.stack[j])
-				}
+		}
+		frameEnd := ci.top
+		if curCallee != nil && curCallee.funcIdx < frameEnd {
+			frameEnd = curCallee.funcIdx
+		}
+		for j := used; j < frameEnd && j < len(th.stack); j++ {
+			if !hasRegBit(&mask, j-base) {
+				setnilvalue(&th.stack[j])
 			}
 		}
 	}
@@ -238,46 +442,66 @@ func (th *State) gcClearThreadStack() {
 func (L *State) gcClearStacks() {
 	g := L.g
 	gcThrMu.Lock()
-	old := gcThrs
-	gcThrs = nil
-	gcThrMu.Unlock()
-	keep := make([]weak.Pointer[State], 0, len(old))
-	for i := range old {
-		p := *(*unsafe.Pointer)(unsafe.Pointer(&old[i]))
+	var mine []weak.Pointer[State]
+	keep := gcThrs[:0]
+	for i := range gcThrs {
+		e := gcThrs[i]
+		p := *(*unsafe.Pointer)(unsafe.Pointer(&e.w))
 		if weakPtrDead(p) {
 			continue
 		}
-		th := old[i].Value()
-		if th == nil {
-			continue
-		}
-		if th.g == g {
-			th.gcClearThreadStack()
-		}
-		if !th.dead {
-			keep = append(keep, old[i])
+		keep = append(keep, e)
+		if e.g == g {
+			mine = append(mine, e.w)
 		}
 	}
-	gcThrMu.Lock()
-	gcThrs = append(gcThrs, keep...)
+	gcThrs = keep
 	gcThrMu.Unlock()
+
+	hasDead := false
+	for i := range mine {
+		p := *(*unsafe.Pointer)(unsafe.Pointer(&mine[i]))
+		if weakPtrDead(p) {
+			continue
+		}
+		if th := mine[i].Value(); th != nil {
+			th.gcClearThreadStack()
+			if th.dead {
+				hasDead = true
+			}
+		}
+	}
+	if hasDead {
+		gcThrMu.Lock()
+		keep := gcThrs[:0]
+		for i := range gcThrs {
+			e := gcThrs[i]
+			p := *(*unsafe.Pointer)(unsafe.Pointer(&e.w))
+			if weakPtrDead(p) {
+				continue
+			}
+			if e.g == g {
+				if th := e.w.Value(); th == nil || th.dead {
+					continue
+				}
+			}
+			keep = append(keep, e)
+		}
+		gcThrs = keep
+		gcThrMu.Unlock()
+	}
 }
 
 // gcPruneWatch drops the list entries whose object has gone.
 func gcPruneWatch() {
 	gcWatchMu.Lock()
-	old := gcWatch
-	gcWatch = nil
-	gcWatchMu.Unlock()
-	keep := make([]weakRef, 0, len(old))
-	for _, w := range old {
-		if w.dead() {
-			continue
+	keep := gcWatch[:0]
+	for _, w := range gcWatch {
+		if !w.dead() {
+			keep = append(keep, w)
 		}
-		keep = append(keep, w)
 	}
-	gcWatchMu.Lock()
-	gcWatch = append(gcWatch, keep...)
+	gcWatch = keep
 	gcWatchMu.Unlock()
 }
 
@@ -517,16 +741,16 @@ func (L *State) closeFinalizers() {
 }
 
 func (L *State) markClosedQueue() {
-	gcMu.Lock()
-	L.g.closed = true
-	left := L.g.pendingRun
-	L.g.pendingRun = nil
-	L.g.pendN.Store(0)
-	gcMu.Unlock()
-	for i := range left {
-		if ttypetag(&left[i].obj) == LUA_VUSERDATA {
-			discardUdataC(uvalue(&left[i].obj))
+	for {
+		L.runFinalizers()
+		gcMu.Lock()
+		if len(L.g.pendingRun) == 0 {
+			L.g.closed = true
+			L.g.pendN.Store(0)
+			gcMu.Unlock()
+			return
 		}
+		gcMu.Unlock()
 	}
 }
 
@@ -720,8 +944,8 @@ func (L *State) callFinalizer(obj Value) {
 	if mt == nil {
 		return
 	}
-	tm := luaH_getshortstr(mt, L.g.tmNames[TM_GC])
-	if !ttisfunction(tm) {
+	tmv := slotVal(luaH_getshortstr(mt, L.g.tmNames[TM_GC]))
+	if !ttisfunction(&tmv) {
 		return
 	}
 	savedTop := L.top
@@ -737,7 +961,7 @@ func (L *State) callFinalizer(obj Value) {
 		L.ci.top = L.top + 4
 	}
 	top := L.GetTop()
-	L.pushValue(*tm)
+	L.pushValue(tmv)
 	L.pushValue(obj)
 	L.ci.callstatus |= CIST_FIN
 	oldah := L.allowhook

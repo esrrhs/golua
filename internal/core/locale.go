@@ -352,7 +352,7 @@ func str2numLocale(s string) string {
 	if i < 0 {
 		return s
 	}
-	return s[:i] + "." + s[i+1:]
+	return s[:i] + "." + s[i+len(localeDecPoint):]
 }
 
 // indexByte and indexString are strings.Index's two shapes, spelled out

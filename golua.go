@@ -52,6 +52,7 @@ type (
 	LHS_assign  = core.LHS_assign
 	TMS         = core.TMS
 	F2Imod      = core.F2Imod
+	Debug       = core.Debug
 )
 
 // ---------------------------------------------------------------------------
@@ -59,6 +60,7 @@ type (
 // ---------------------------------------------------------------------------
 
 func NewState() *State                           { return core.NewState() }
+func Version(L *State) float64                   { return core.Version(L) }
 func TypeName(tp int) string                     { return core.TypeName(tp) }
 func UpvalueIndex(i int) int                     { return core.UpvalueIndex(i) }
 func OpenBase(L *State) int                      { return core.OpenBase(L) }
@@ -161,6 +163,20 @@ const (
 	LUA_OPSHR  = core.LUA_OPSHR
 	LUA_OPUNM  = core.LUA_OPUNM
 	LUA_OPBNOT = core.LUA_OPBNOT
+
+	LUA_OPEQ = core.LUA_OPEQ
+	LUA_OPLT = core.LUA_OPLT
+	LUA_OPLE = core.LUA_OPLE
+
+	LUA_HOOKCALL     = core.LUA_HOOKCALL
+	LUA_HOOKRET      = core.LUA_HOOKRET
+	LUA_HOOKLINE     = core.LUA_HOOKLINE
+	LUA_HOOKCOUNT    = core.LUA_HOOKCOUNT
+	LUA_HOOKTAILCALL = core.LUA_HOOKTAILCALL
+	LUA_MASKCALL     = core.LUA_MASKCALL
+	LUA_MASKRET      = core.LUA_MASKRET
+	LUA_MASKLINE     = core.LUA_MASKLINE
+	LUA_MASKCOUNT    = core.LUA_MASKCOUNT
 )
 
 // ---------------------------------------------------------------------------

@@ -331,8 +331,11 @@ func pkPushNextTemplate(L *State, path string) (rest string, ok bool) {
 // the aggregated error message and returns ("", false).
 func pkSearchPath(L *State, name, path, sep, dirsep string) (string, bool) {
 	msg := L.NewBuffer() /* to build error message */
-	/* C: luaL_addgsub / strlen — truncate name at first NUL. */
+	/* C: luaL_addgsub / strlen — truncate C-string args at first NUL. */
 	name = luaCStr(name)
+	path = luaCStr(path)
+	sep = luaCStr(sep)
+	dirsep = luaCStr(dirsep)
 	if sep != "" { /* non-empty separator? */
 		name = L.GSub(name, sep, dirsep) /* replace it by 'dirsep' */
 	}
@@ -426,7 +429,7 @@ func pkSearcherC(L *State) int {
 // pkSearcherCRoot is searcher_Croot: a C submodule may live inside the
 // library named by the part of the module name before the first dot.
 func pkSearcherCRoot(L *State) int {
-	name := L.CheckString(1)
+	name := luaCStr(L.CheckString(1))
 	p := strings.IndexByte(name, '.')
 	if p < 0 {
 		return 0 /* is root */
@@ -452,7 +455,7 @@ func pkSearcherCRoot(L *State) int {
 // package.preload. 5.3.4 returns only the loader (findloader's
 // lua_call(..., 2) supplies nil as the second require argument).
 func pkSearcherPreload(L *State) int {
-	name := L.CheckString(1)
+	name := luaCStr(L.CheckString(1))
 	L.GetField(LUA_REGISTRYINDEX, pkPreloadTable)
 	if L.GetField(-1, name) == LUA_TNIL { /* not found? */
 		L.PushFString("\n\tno field package.preload['%s']", name)

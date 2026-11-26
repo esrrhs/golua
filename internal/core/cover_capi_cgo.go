@@ -153,10 +153,10 @@ func exerciseCAPI(dir string) error {
 	}
 	lua_pop(p, 2)
 
-	if luaL_execresult(p, 1) != 1 || lua_toboolean(p, -1) == 0 {
+	if luaL_execresult(p, 0) != 3 || lua_toboolean(p, -3) == 0 {
 		return fmt.Errorf("execresult")
 	}
-	lua_pop(p, 1)
+	lua_pop(p, 3)
 
 	nameMT := cs("COVER_MT")
 	if luaL_newmetatable(p, nameMT) != 1 {

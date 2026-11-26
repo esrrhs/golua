@@ -1207,7 +1207,7 @@ func strGetFormat(L *State, strfrmt string, i int) (string, int) {
 		L.Error2("invalid format (width or precision too long)")
 	}
 	if p >= len(strfrmt) {
-		L.Error2("invalid option '%%' to 'format'")
+		L.Error2("invalid option '%%%c' to 'format'", 0)
 	}
 	var form string
 	if i > 0 && strfrmt[i-1] == strEsc {
@@ -1718,8 +1718,9 @@ func strFormat(L *State) int {
 				if !strings.Contains(form, ".") && len(s) >= 100 {
 					b.AddValue() /* keep entire string */
 				} else { /* format the string */
-					b.AddString(strFormatS(form, s))
-					L.Pop(1) /* remove result from 'strToLString' */
+					formatted := strFormatS(form, s)
+					L.Pop(1) /* remove result from 'strToLString' before buffer may push UBox */
+					b.AddString(formatted)
 				}
 			}
 		default: /* also treat cases 'pnLlh' — 5.3.4 wording */
@@ -2123,10 +2124,10 @@ func strPackSize(L *State) int {
 	for i := 0; i < len(fmtstr); {
 		var size, ntoalign int
 		opt := strGetDetails(&h, totalsize, fmtstr, &i, &size, &ntoalign)
-		L.ArgCheck(opt != strKstring && opt != strKzstr, 1, "variable-length format")
 		size += ntoalign /* total space used by option */
 		L.ArgCheck(totalsize <= strPackMaxSize-size, 1, "format result too large")
 		totalsize += size
+		L.ArgCheck(opt != strKstring && opt != strKzstr, 1, "variable-length format")
 	}
 	L.PushInteger(int64(totalsize))
 	return 1

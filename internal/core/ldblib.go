@@ -30,6 +30,11 @@ const (
 	dbMaskRet   = 1 << 1 // LUA_MASKRET
 	dbMaskLine  = 1 << 2 // LUA_MASKLINE
 	dbMaskCount = 1 << 3 // LUA_MASKCOUNT
+
+	LUA_MASKCALL  = dbMaskCall
+	LUA_MASKRET   = dbMaskRet
+	LUA_MASKLINE  = dbMaskLine
+	LUA_MASKCOUNT = dbMaskCount
 )
 
 // hook events (lua.h)
@@ -39,10 +44,16 @@ const (
 	hookLine
 	hookCount
 	hookTailCall
+
+	LUA_HOOKCALL     = hookCall
+	LUA_HOOKRET      = hookRet
+	LUA_HOOKLINE     = hookLine
+	LUA_HOOKCOUNT    = hookCount
+	LUA_HOOKTAILCALL = hookTailCall
 )
 
-// dbAr collects the fields of lua_Debug that the library fills in.
-type dbAr struct {
+// Debug collects the fields of lua_Debug that the library fills in.
+type Debug struct {
 	event           int
 	source          string
 	shortSrc        string
@@ -58,6 +69,8 @@ type dbAr struct {
 	istailcall      bool
 	ci              *CallInfo
 }
+
+type dbAr = Debug
 
 // ---------------------------------------------------------------------
 // counterparts of the debug API (ldebug.c / lapi.c)
@@ -118,10 +131,11 @@ func dbFindLocal(L *State, ci *CallInfo, n int) (string, int) {
 	if isLua(ci) && n < 0 { /* access to vararg values? */
 		cl := clLvalue(&L.stack[ci.funcIdx])
 		nparams := int(cl.p.numparams)
-		vn := -n /* 1-based vararg index */
-		if vn >= (ci.base-ci.funcIdx)-nparams {
+		maxVararg := (ci.base - ci.funcIdx) - nparams
+		if maxVararg <= 0 || -uint64(n) >= uint64(maxVararg) {
 			return "", 0 /* no such vararg */
 		}
+		vn := int(-uint64(n)) /* 1-based vararg index */
 		return "(*vararg)", ci.funcIdx + nparams + vn
 	}
 	base := ci.funcIdx + 1
@@ -273,6 +287,9 @@ func dbGetInfo(L *State, what string, ar *dbAr) bool {
 	var fv *Value
 	var ci *CallInfo
 	if len(what) > 0 && what[0] == '>' {
+		if L.top <= L.ci.funcIdx+1 {
+			return false
+		}
 		ci = nil
 		fv = &L.stack[L.top-1] /* get function from stack */
 		what = what[1:]        /* skip the '>' */
@@ -418,17 +435,17 @@ func dbSetUserValue(L *State) int {
 // dbSetTabSS is settabss: t[k] = v. Note that C pushes an empty string
 // as an empty string; only a NULL (the absent 'name') becomes nil.
 func dbSetTabSS(L *State, k, v string) {
-	L.PushString(v)
+	L.PushString(luaCStr(v))
 	L.SetField(-2, k)
 }
 
 // dbSetTabSSNull is settabss for 'ar.name', which C stores as NULL (and
-// therefore pushes as nil) when the function has no name.
-func dbSetTabSSNull(L *State, k, v string) {
-	if v == "" {
+// therefore pushes as nil) iff ar.namewhat == "".
+func dbSetTabSSNull(L *State, k, v string, isNull bool) {
+	if isNull {
 		L.PushNil()
 	} else {
-		L.PushString(v)
+		L.PushString(luaCStr(v))
 	}
 	L.SetField(-2, k)
 }
@@ -458,14 +475,14 @@ func dbGetInfoFunc(L *State) int {
 	var ar dbAr
 	arg := 0
 	L1 := dbGetThread(L, &arg)
-	options := L.OptString(arg+2, "flnStu") /* 5.3.4: no option r; no ArgCheck rejecting leading '>' (that is 5.4) */
+	options := luaCStr(L.OptString(arg+2, "flnStu")) /* 5.3.4: C const char* options */
 	dbCheckStack(L, L1, 3)
 	if L.IsFunction(arg + 1) { /* info about a function? */
 		options = ">" + options /* add '>' to 'options' */
 		L.PushValue(arg + 1)    /* move function to 'L1' stack */
 		L1.XMove(L, 1)
 	} else { /* stack level */
-		level := int(L.CheckInteger(arg + 1))
+		level := int(int32(L.CheckInteger(arg + 1)))
 		if !dbGetStack(L1, level, &ar) {
 			L.PushNil() /* level out of range */
 			return 1
@@ -491,9 +508,7 @@ func dbGetInfoFunc(L *State) int {
 		dbSetTabSB(L, "isvararg", ar.isvararg)
 	}
 	if strings.ContainsRune(options, 'n') {
-		dbSetTabSSNull(L, "name", ar.name) /* nil when there is no name */
-		/* 'namewhat' is "" when there is no name, which is a real
-		   (empty) string and must not be turned into nil */
+		dbSetTabSSNull(L, "name", ar.name, ar.namewhat == "") /* nil iff ar.namewhat == "" */
 		L.PushString(ar.namewhat)
 		L.SetField(-2, "namewhat")
 	}
@@ -512,8 +527,8 @@ func dbGetInfoFunc(L *State) int {
 func dbGetLocalFunc(L *State) int {
 	arg := 0
 	L1 := dbGetThread(L, &arg)
-	nvar := int(L.CheckInteger(arg + 2)) /* local-variable index */
-	if L.IsFunction(arg + 1) {           /* function argument? */
+	nvar := int(int32(L.CheckInteger(arg + 2))) /* local-variable index */
+	if L.IsFunction(arg + 1) {                  /* function argument? */
 		L.PushValue(arg + 1) /* push function */
 		/* information about a non-active function: the name of a
 		   parameter, as it is at the start of the function */
@@ -532,7 +547,7 @@ func dbGetLocalFunc(L *State) int {
 		return 1 /* return only name (there is no value) */
 	}
 	var ar dbAr
-	level := int(L.CheckInteger(arg + 1))
+	level := int(int32(L.CheckInteger(arg + 1)))
 	if !dbGetStack(L1, level, &ar) { /* out of range? */
 		return L.ArgError(arg+1, "level out of range")
 	}
@@ -552,8 +567,8 @@ func dbSetLocalFunc(L *State) int {
 	arg := 0
 	L1 := dbGetThread(L, &arg)
 	var ar dbAr
-	level := int(L.CheckInteger(arg + 1))
-	nvar := int(L.CheckInteger(arg + 2))
+	level := int(int32(L.CheckInteger(arg + 1)))
+	nvar := int(int32(L.CheckInteger(arg + 2)))
 	if !dbGetStack(L1, level, &ar) { /* out of range? */
 		return L.ArgError(arg+1, "level out of range")
 	}
@@ -713,9 +728,9 @@ func dbSetHook(L *State) int {
 		mask = 0
 		count = 0 /* turn off hooks */
 	} else {
-		smask := L.CheckString(arg + 2)
+		smask := luaCStr(L.CheckString(arg + 2))
 		L.CheckType(arg+1, LUA_TFUNCTION)
-		count = int(L.OptInteger(arg+3, 0))
+		count = int(int32(L.OptInteger(arg+3, 0)))
 		hook = dbHookFunc
 		mask = dbMakeMask(smask, count)
 	}
@@ -766,17 +781,19 @@ func dbGetHook(L *State) int {
 // leaving it out was only ever a missing function and not a design
 // decision.
 func dbDebugFunc(L *State) int {
-	in := bufio.NewReader(os.Stdin)
 	for {
 		fmt.Fprint(os.Stderr, dbDebugPrompt)
-		line, err := dbReadCommand(in)
+		line, err := dbReadCommandUnbuffered()
 		if err != nil || line == "cont\n" {
 			return 0
 		}
-		if lerr := L.LoadBytes([]byte(line), "=(debug command)"); lerr != nil {
+		if lerr := L.LoadBytes([]byte(luaCStr(line)), "=(debug command)"); lerr != nil {
 			fmt.Fprintf(os.Stderr, "%s\n", lerr.Error())
 		} else if L.PCall(0, 0, 0) != LUA_OK {
-			msg, _ := L.ToString(-1)
+			msg, ok := L.ToString(-1)
+			if !ok {
+				msg = "(null)"
+			}
 			fmt.Fprintf(os.Stderr, "%s\n", msg)
 		}
 		L.SetTop(0) /* remove eventual returns */
@@ -791,8 +808,30 @@ const (
 	dbDebugLine = 250
 )
 
-// dbReadCommand is the 'fgets' of db_debug: at most dbDebugLine-1 bytes,
-// stopping after the newline, which is part of what it returns.
+// dbReadCommandUnbuffered reads at most dbDebugLine-1 bytes from os.Stdin
+// without over-buffering past '\n' so subsequent io.stdin reads are preserved.
+func dbReadCommandUnbuffered() (string, error) {
+	var b []byte
+	var one [1]byte
+	for len(b) < dbDebugLine-1 {
+		n, err := os.Stdin.Read(one[:])
+		if n > 0 {
+			b = append(b, one[0])
+			if one[0] == '\n' {
+				break
+			}
+		}
+		if err != nil {
+			if len(b) == 0 {
+				return "", err
+			}
+			break /* a last line with no newline in it */
+		}
+	}
+	return string(b), nil
+}
+
+// dbReadCommand is kept for any internal test helpers calling it on bufio.Reader.
 func dbReadCommand(in *bufio.Reader) (string, error) {
 	var b []byte
 	for len(b) < dbDebugLine-1 {
@@ -820,7 +859,7 @@ func dbTraceback(L *State) int {
 		if L != L1 {
 			level = 0
 		}
-		L.Traceback(L1, msg, ok, int(L.OptInteger(arg+2, level)))
+		L.Traceback(L1, msg, ok, int(int32(L.OptInteger(arg+2, level))))
 	} else {
 		L.PushValue(arg + 1) /* return it untouched */
 	}

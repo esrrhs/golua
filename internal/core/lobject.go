@@ -363,16 +363,28 @@ func setnilkey(n *node) { n.keytt = LUA_VNIL; n.kp = nil; n.ki = 0 }
 type Table struct {
 	flags       byte   // 1<<p means tagmethod(p) is not present
 	lsizenode   byte   // log2 of size of 'node' array
+	gIDLo       uint16 // Go-only: low 16 bits of owning globalState ID (packs in padding)
 	sizearray   uint32 // size of array part (lobject.h 5.3.4)
 	array       []Value
 	nodes       []node
 	lastfree    int
 	metatable   *Table
-	weakMode    byte // Go-only: "k"/"v"/"kv" bits (C walks GC weak lists)
-	cachedMode  byte // Go-only: cached __mode when this table is used as a metatable
-	modeCached  bool // Go-only: whether cachedMode is valid
-	weakTracked bool // Go-only: whether this table is in gcWeakTables
-	finalized   bool // Go-only: Go finalizer armed for '__gc'
+	weakMode    byte   // Go-only: "k"/"v"/"kv" bits (C walks GC weak lists)
+	cachedMode  byte   // Go-only: cached __mode when this table is used as a metatable
+	modeCached  bool   // Go-only: whether cachedMode is valid
+	weakTracked bool   // Go-only: whether this table is in gcWeakTables
+	finalized   bool   // Go-only: Go finalizer armed for '__gc'
+	isMT        bool   // Go-only: table has been assigned as a metatable
+	gIDHi       uint16 // Go-only: high 16 bits of owning globalState ID (sizeof(Table)==80)
+}
+
+func (t *Table) stateID() uint32 {
+	return uint32(t.gIDLo) | (uint32(t.gIDHi) << 16)
+}
+
+func (t *Table) setStateID(id uint32) {
+	t.gIDLo = uint16(id)
+	t.gIDHi = uint16(id >> 16)
 }
 
 func sizenode(t *Table) int { return 1 << t.lsizenode }
@@ -446,7 +458,9 @@ type Proto struct {
 	lineinfo []int32
 	locvars  []LocVar
 	source   *TString
-	cache    *LClosure /* last-created closure of this proto (5.3 reuse) */
+	cache    weak.Pointer[LClosure] /* last-created closure of this proto (5.3 weak reuse) */
+	liveIn   [][4]uint64            /* lazy register liveness before each pc (Go GC stack clear) */
+	liveOut  [][4]uint64            /* lazy register liveness after each pc (Go GC stack clear) */
 }
 
 // ---------------------------------------------------------------------
@@ -741,6 +755,7 @@ func luaO_tostring(L *State, obj *Value) {
 
 // luaO_chunkid formats a source into a chunk id (lobject.c).
 func luaO_chunkid(source string) string {
+	source = luaCStr(source)
 	const rets = "..."
 	const pre = "[string \""
 	const pos = "\"]"
@@ -1048,8 +1063,7 @@ func pushfString(L *State, format string, args ...any) *TString {
 		}
 		// format[i] == '%'
 		if i+1 >= len(format) {
-			b.WriteByte('%')
-			break
+			luaG_runerror(L, "invalid option '%%%c' to 'lua_pushfstring'", 0)
 		}
 		switch format[i+1] {
 		case 's':

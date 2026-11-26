@@ -17,5 +17,5 @@ import "C"
 // runtime.cgocall trampoline). Experimental (-tags golua_fastc).
 // Nested Go→C→Go(//export)→C is supported; see package fastcall.
 func callCFunction(f unsafe.Pointer, p *C.lua_State) int {
-	return int(fastcall.Call1(uintptr(f), uintptr(unsafe.Pointer(p))))
+	return int(int32(fastcall.Call1(uintptr(f), uintptr(unsafe.Pointer(p)))))
 }

@@ -13,6 +13,8 @@
 //	upisopen(up)       → uv.open (index-stack Spec)
 package core
 
+import "unsafe"
+
 // UpVal is an upvalue: either open (pointing to a stack slot) or closed.
 // C (lfunc.h): TValue *v + refcount + union { open{next,touched} | value }.
 // Go: index-stack specialization (intentional); no refcount / twups (Go GC).
@@ -30,6 +32,7 @@ type UpVal struct {
 type CClosure struct {
 	nupvalues int
 	f         GoFunc
+	cFuncPtr  unsafe.Pointer // non-nil for C extension functions pushed via cgo
 	upvalue   []Value
 }
 
@@ -107,14 +110,16 @@ func luaF_findupval(L *State, level int) *UpVal {
  */
 func luaF_close(L *State, level int) {
 	for len(L.openupval) > 0 {
-		uv := L.openupval[len(L.openupval)-1]
+		last := len(L.openupval) - 1
+		uv := L.openupval[last]
 		if uv.idx < level {
 			break
 		}
 		uv.v = L.stack[uv.idx] /* move value to upvalue slot */
 		uv.open = false        /* now current value lives here */
 		uv.L = nil
-		L.openupval = L.openupval[:len(L.openupval)-1]
+		L.openupval[last] = nil /* do not pin closed UpVal in backing slice */
+		L.openupval = L.openupval[:last]
 	}
 }
 

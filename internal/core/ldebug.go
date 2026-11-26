@@ -64,7 +64,7 @@ func luaG_addinfo(L *State, msg string, src *TString, line int) string {
 	if src != nil {
 		buff = luaO_chunkid(src.val)
 	}
-	s := fmt.Sprintf("%s:%d: %s", buff, line, msg)
+	s := fmt.Sprintf("%s:%d: %s", buff, line, luaCStr(msg))
 	L.pushMessage(luaS_newlstr(L, s))
 	return s
 }
@@ -471,7 +471,11 @@ func findlocal(L *State, ci *CallInfo, n int) (string, int) {
 	var base int
 	if isLua(ci) {
 		if n < 0 { /* access to vararg values? */
-			return findvararg(L, ci, -n)
+			maxVararg := (ci.base - ci.funcIdx) - int(clLvalue(&L.stack[ci.funcIdx]).p.numparams)
+			if maxVararg <= 0 || -uint64(n) >= uint64(maxVararg) {
+				return "", 0
+			}
+			return findvararg(L, ci, int(-uint64(n)))
 		}
 		base = ci.base
 		name = luaF_getlocalname(clLvalue(&L.stack[ci.funcIdx]).p, n, currentpc(ci))
@@ -501,6 +505,12 @@ func findlocal(L *State, ci *CallInfo, n int) (string, int) {
 // dbMaskCount; count is the instruction count between count hooks.
 func (L *State) SetHook(hook func(L *State, ar *dbAr), mask, count int) {
 	L.installHook(hook, mask, count, true)
+}
+
+// RequestInterrupt atomically requests a SIGINT hook installation on L at the
+// next VM instruction or call boundary, avoiding data races from a signal goroutine.
+func (L *State) RequestInterrupt() {
+	L.interrupted.Store(true)
 }
 
 // SetInterruptHook installs the stand-alone interpreter's SIGINT hook
@@ -542,6 +552,9 @@ func (L *State) installHook(hook func(L *State, ar *dbAr), mask, count int, exte
 	L.hookcount = count /* resethookcount(L) */
 	L.hookmask = byte(mask)
 	L.hookExternal = external && hook != nil
+	if !L.hookExternal {
+		L.cHook = nil
+	}
 	if mask != 0 {
 		setTraps(L) /* Go VM trap fastpath (vs per-insn mask in 5.3.4) */
 	}

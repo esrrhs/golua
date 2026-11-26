@@ -288,8 +288,8 @@ func (c *luac) dump(L *State, f *Proto) bool {
 
 // upvalName is UPVALNAME(x).
 func (c *luac) upvalName(f *Proto, x int) string {
-	if f.upvalues[x].name != nil {
-		return f.upvalues[x].name.val
+	if x >= 0 && x < len(f.upvalues) && f.upvalues[x].name != nil {
+		return luaCStr(f.upvalues[x].name.val)
 	}
 	return "-"
 }
@@ -335,6 +335,10 @@ func (c *luac) printString(ts *TString) {
 // Switch uses ttypetag (≡ C ttype, variant bits). Default format is 5.3.4
 // "? type=%d", not 5.4 "?%d".
 func (c *luac) printConstant(f *Proto, i int) {
+	if i < 0 || i >= len(f.k) {
+		fmt.Fprint(c.out, "?")
+		return
+	}
 	o := &f.k[i]
 	switch ttypetag(o) { /* C: switch (ttype(o)) */
 	case LUA_VNIL:
@@ -383,7 +387,7 @@ func ss(x int) string {
 func (c *luac) printHeader(f *Proto) {
 	s := "=?"
 	if f.source != nil {
-		s = f.source.val
+		s = luaCStr(f.source.val)
 	}
 	if len(s) > 0 && (s[0] == '@' || s[0] == '=') {
 		s = s[1:]
@@ -513,11 +517,17 @@ func (c *luac) printCode(f *Proto) {
 		case OP_JMP, OP_FORLOOP, OP_FORPREP, OP_TFORLOOP:
 			fmt.Fprintf(c.out, "\t; to %d", sbx+pc+2)
 		case OP_CLOSURE:
-			fmt.Fprintf(c.out, "\t; %p", f.p[bx])
+			if bx >= 0 && bx < len(f.p) {
+				fmt.Fprintf(c.out, "\t; %p", f.p[bx])
+			} else {
+				fmt.Fprint(c.out, "\t; ?")
+			}
 		case OP_SETLIST:
 			if carg == 0 {
-				pc++ /* C: (int)code[++pc] — raw next Instruction word (EXTRAARG) */
-				fmt.Fprintf(c.out, "\t; %d", int(packInstruction(code[pc])))
+				if pc+1 < len(code) {
+					pc++ /* C: (int)code[++pc] — raw next Instruction word (EXTRAARG) */
+					fmt.Fprintf(c.out, "\t; %d", int32(packInstruction(code[pc])))
+				}
 			} else {
 				fmt.Fprintf(c.out, "\t; %d", carg)
 			}
@@ -541,8 +551,12 @@ func (c *luac) printDebug(f *Proto) {
 	n = f.sizelocvars
 	fmt.Fprintf(c.out, "locals (%d) for %p:\n", n, f)
 	for i := 0; i < n; i++ {
+		vname := ""
+		if f.locvars[i].varname != nil {
+			vname = luaCStr(f.locvars[i].varname.val)
+		}
 		fmt.Fprintf(c.out, "\t%d\t%s\t%d\t%d\n", i,
-			f.locvars[i].varname.val, f.locvars[i].startpc+1, f.locvars[i].endpc+1)
+			vname, f.locvars[i].startpc+1, f.locvars[i].endpc+1)
 	}
 	n = f.sizeupvalues
 	fmt.Fprintf(c.out, "upvalues (%d) for %p:\n", n, f)

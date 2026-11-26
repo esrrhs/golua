@@ -204,11 +204,17 @@ func checkname(ls *LexState, e *expdesc) {
 	codestring(ls, e, str_checkname(ls))
 }
 
+func growlimit(L *State, v, l int, what string) {
+	if v > l {
+		luaG_runerror(L, "too many %s (limit is %d)", what, l)
+	}
+}
+
 func registerlocalvar(ls *LexState, varname *TString) int {
 	fs := ls.fs
 	f := fs.f
 	/* C: luaM_growvector(..., SHRT_MAX, "local variables"); no barrier (Go GC) */
-	checklimit(fs, fs.nlocvars+1, SHRT_MAX, "local variables")
+	growlimit(ls.L, fs.nlocvars+1, SHRT_MAX, "local variables")
 	if len(f.locvars) <= fs.nlocvars {
 		f.locvars = append(f.locvars, LocVar{})
 	}
@@ -224,7 +230,7 @@ func new_localvar(ls *LexState, name *TString) {
 	reg := registerlocalvar(ls, name)
 	checklimit(fs, dyd.actvar.n+1-fs.firstlocal, MAXVARS, "local variables")
 	/* C: luaM_growvector(..., MAX_INT, "local variables") on dyd->actvar */
-	checklimit(fs, dyd.actvar.n+1, maxInt, "local variables")
+	growlimit(ls.L, dyd.actvar.n+1, maxInt, "local variables")
 	if len(dyd.actvar.arr) <= dyd.actvar.n {
 		dyd.actvar.arr = append(dyd.actvar.arr, Vardesc{})
 	}
@@ -468,7 +474,7 @@ func findlabel(ls *LexState, g int) bool {
 func newlabelentry(ls *LexState, l *Labellist, name *TString, line, pc int) int {
 	n := l.n
 	/* C: luaM_growvector(..., SHRT_MAX, "labels/gotos") */
-	checklimit(ls.fs, n+1, SHRT_MAX, "labels/gotos")
+	growlimit(ls.L, n+1, SHRT_MAX, "labels/gotos")
 	if len(l.arr) <= n {
 		l.arr = append(l.arr, Labeldesc{})
 	}
@@ -690,7 +696,7 @@ func addprototype(ls *LexState) *Proto {
 	fs := ls.fs
 	f := fs.f
 	/* C: luaM_growvector(..., MAXARG_Bx, "functions"); nil-fill omitted (append) */
-	checklimit(fs, fs.np+1, MAXARG_Bx, "functions")
+	growlimit(ls.L, fs.np+1, MAXARG_Bx, "functions")
 	if fs.np >= len(f.p) {
 		f.p = append(f.p, nil)
 	}

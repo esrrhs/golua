@@ -299,9 +299,14 @@ func setnodekeyMode(n *node, k *Value, mode byte) {
 
 const gcWeakPruneMin = 256
 
+type gcWeakEntry struct {
+	w   weak.Pointer[Table]
+	gID uint32
+}
+
 var (
 	gcWeakMu        sync.Mutex
-	gcWeakTables    []weak.Pointer[Table] // the weak tables themselves, weakly
+	gcWeakTables    []gcWeakEntry // the weak tables themselves, weakly, tagged by stateID
 	gcWeakNextPrune = gcWeakPruneMin
 	gcWeakCount     atomic.Int32 // nonzero while any weak table exists
 )
@@ -364,11 +369,12 @@ func gcTrackWeakTable(t *Table) {
 		return
 	}
 	t.weakTracked = true
+	id := t.stateID()
 	gcWeakMu.Lock()
 	if len(gcWeakTables) >= gcWeakNextPrune {
 		alive := gcWeakTables[:0]
 		for i := range gcWeakTables {
-			p := *(*unsafe.Pointer)(unsafe.Pointer(&gcWeakTables[i]))
+			p := *(*unsafe.Pointer)(unsafe.Pointer(&gcWeakTables[i].w))
 			if !weakPtrDead(p) {
 				alive = append(alive, gcWeakTables[i])
 			}
@@ -376,9 +382,35 @@ func gcTrackWeakTable(t *Table) {
 		gcWeakTables = alive
 		gcWeakNextPrune = len(gcWeakTables)*2 + gcWeakPruneMin
 	}
-	gcWeakTables = append(gcWeakTables, weak.Make(t))
+	gcWeakTables = append(gcWeakTables, gcWeakEntry{w: weak.Make(t), gID: id})
 	gcWeakMu.Unlock()
 	gcWeakCount.Store(1)
+}
+
+// syncMetatableUsers immediately updates any tracked weak tables in the same
+// state whose metatable is mt when mt is mutated in place (e.g. mt.__mode = "").
+func syncMetatableUsers(mt *Table) {
+	if gcWeakCount.Load() == 0 {
+		return
+	}
+	id := mt.stateID()
+	gcWeakMu.Lock()
+	var snap []weak.Pointer[Table]
+	for i := range gcWeakTables {
+		if gcWeakTables[i].gID != id {
+			continue
+		}
+		p := *(*unsafe.Pointer)(unsafe.Pointer(&gcWeakTables[i].w))
+		if !weakPtrDead(p) {
+			snap = append(snap, gcWeakTables[i].w)
+		}
+	}
+	gcWeakMu.Unlock()
+	for i := range snap {
+		if t := snap[i].Value(); t != nil && t.metatable == mt {
+			t.syncWeakMode()
+		}
+	}
 }
 
 // syncWeakMode ensures t.weakMode and its stored entries match its
@@ -453,6 +485,9 @@ func (t *Table) applyWeakMode(mode byte) {
 // luaC_checkWeakMode is the '__mode' half of setmetatable: a table whose
 // metatable has a weak '__mode' stores its weak keys/values as weak.Pointer.
 func luaC_checkWeakMode(L *State, t *Table, mt *Table) {
+	if mt != nil {
+		mt.isMT = true
+	}
 	mode := parseWeakModeTable(mt)
 	if mode != 0 && L != nil && L.g != nil {
 		L.g.gcDebt = 0
@@ -461,20 +496,23 @@ func luaC_checkWeakMode(L *State, t *Table, mt *Table) {
 }
 
 // gcSweepWeak cleans dead weak entries (already collected by Go's runtime
-// GC) across all tracked weak tables and prunes dead/non-weak tables from
-// gcWeakTables. It never calls runtime.GC().
+// GC) across tracked weak tables belonging to L's state and prunes dead/non-weak
+// tables from gcWeakTables. Never touches tables owned by other States.
 func (L *State) gcSweepWeak() {
-	_ = L
-	if gcWeakCount.Load() == 0 {
+	if L == nil || L.g == nil || gcWeakCount.Load() == 0 {
 		return
 	}
+	myID := L.g.id
 	gcWeakMu.Lock()
-	snap := append([]weak.Pointer[Table](nil), gcWeakTables...)
+	var snap []weak.Pointer[Table]
 	alive := gcWeakTables[:0]
 	for i := range gcWeakTables {
-		p := *(*unsafe.Pointer)(unsafe.Pointer(&gcWeakTables[i]))
+		p := *(*unsafe.Pointer)(unsafe.Pointer(&gcWeakTables[i].w))
 		if !weakPtrDead(p) {
 			alive = append(alive, gcWeakTables[i])
+			if gcWeakTables[i].gID == myID {
+				snap = append(snap, gcWeakTables[i].w)
+			}
 		}
 	}
 	gcWeakTables = alive
@@ -484,7 +522,7 @@ func (L *State) gcSweepWeak() {
 		gcWeakCount.Store(0)
 		return
 	}
-	anyWeak := false
+	anyMyWeak := false
 	for i := range snap {
 		p := *(*unsafe.Pointer)(unsafe.Pointer(&snap[i]))
 		if weakPtrDead(p) {
@@ -497,21 +535,27 @@ func (L *State) gcSweepWeak() {
 		mode := parseWeakModeTable(t.metatable)
 		t.applyWeakMode(mode)
 		if mode != 0 {
-			anyWeak = true
+			anyMyWeak = true
 		}
 	}
-	if !anyWeak {
+	if !anyMyWeak && len(snap) > 0 {
 		gcWeakMu.Lock()
 		keep := gcWeakTables[:0]
 		for i := range gcWeakTables {
-			p := *(*unsafe.Pointer)(unsafe.Pointer(&gcWeakTables[i]))
-			if !weakPtrDead(p) {
-				if t := gcWeakTables[i].Value(); t != nil {
-					if t.weakMode != 0 {
-						keep = append(keep, gcWeakTables[i])
-					} else {
-						t.weakTracked = false
-					}
+			e := gcWeakTables[i]
+			p := *(*unsafe.Pointer)(unsafe.Pointer(&e.w))
+			if weakPtrDead(p) {
+				continue
+			}
+			if e.gID != myID {
+				keep = append(keep, e)
+				continue
+			}
+			if t := e.w.Value(); t != nil {
+				if t.weakMode != 0 {
+					keep = append(keep, e)
+				} else {
+					t.weakTracked = false
 				}
 			}
 		}

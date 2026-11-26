@@ -41,10 +41,7 @@ func l_hashfloat(n float64) int {
 		return 0
 	}
 	frac, exp := math.Frexp(n)
-	v := frac * 2147483648.0 // -INT_MIN
-	if v != math.Trunc(v) {  /* is 'n' inf/-inf/NaN? */
-		return 0
-	}
+	v := frac * 2147483648.0 // -INT_MIN; |frac|<1 so v always fits in int64
 	u := uint32(int64(exp)) + uint32(int64(v))
 	if u <= uint32(math.MaxInt32) {
 		return int(u)
@@ -70,6 +67,8 @@ func mainpositionTV(L *State, t *Table, key *Value) int {
 		return hashboolean(t, 0)
 	case LUA_VLIGHTUSERDATA:
 		return hashpointer(t, pvalue(key))
+	case luaVIntK:
+		return hashint(t, key.i)
 	case LUA_VLCF: // C: hashpointer(t, fvalue(key)); bits live in v.p
 		return hashpointer(t, pvalue(key))
 	default:
@@ -263,6 +262,9 @@ func getfreepos(t *Table) int {
 // luaH_new creates a new table (ltable.c).
 func luaH_new(L *State) *Table {
 	t := &Table{}
+	if L != nil && L.g != nil {
+		t.setStateID(L.g.id)
+	}
 	t.flags = ^byte(0) /* cast_byte(~0) */
 	t.array = nil
 	t.sizearray = 0
@@ -274,6 +276,9 @@ func luaH_new(L *State) *Table {
 func invalidateTMcache(t *Table) {
 	t.flags = 0
 	t.modeCached = false
+	if t.isMT {
+		syncMetatableUsers(t)
+	}
 }
 
 // luaH_free is a no-op: the Go GC reclaims the table (ltable.c IGNORE).
@@ -462,9 +467,9 @@ func luaH_newkey(L *State, t *Table, key *Value) *Value {
 		}
 	}
 	mp := mainpositionTV(L, t, key)
+	var mpk Value
 	if !isdummy(t) {
-		var mpkCheck Value
-		getnodekey(&mpkCheck, &t.nodes[mp])
+		getnodekey(&mpk, &t.nodes[mp])
 		_ = checkSlot(&t.nodes[mp].val)
 	}
 	if !ttisnil(&t.nodes[mp].val) || isdummy(t) { /* main position is taken? */
@@ -474,28 +479,42 @@ func luaH_newkey(L *State, t *Table, key *Value) *Value {
 			/* whatever called 'newkey' takes care of TM cache */
 			return luaH_set(L, t, key) /* insert key into grown table */
 		}
-		var mpk Value
-		getnodekey(&mpk, &t.nodes[mp])
-		othern := mainpositionTV(L, t, &mpk)
-		if othern != mp { /* is colliding node out of its main position? */
-			/* yes; move colliding node into free position */
-			for othern+int(t.nodes[othern].next) != mp { /* find previous */
-				othern += int(t.nodes[othern].next)
+		if !ttisnil(&mpk) && !ttisdeadkey(&mpk) {
+			othern := mainpositionTV(L, t, &mpk)
+			if othern != mp { /* is colliding node out of its main position? */
+				/* yes; move colliding node into free position */
+				for othern+int(t.nodes[othern].next) != mp { /* find previous */
+					if t.nodes[othern].next == 0 {
+						break
+					}
+					othern += int(t.nodes[othern].next)
+				}
+				if othern+int(t.nodes[othern].next) == mp {
+					t.nodes[othern].next = int32(f - othern) /* rechain to point to 'f' */
+					t.nodes[f] = t.nodes[mp]                 /* copy colliding node into free pos. */
+					if t.nodes[mp].next != 0 {
+						t.nodes[f].next += int32(mp - f) /* correct 'next' */
+						t.nodes[mp].next = 0             /* now 'mp' is free */
+					}
+					setnilvalue(&t.nodes[mp].val)
+				} else {
+					/* Concurrent weak-key cleanup altered chain; chain from mp */
+					if t.nodes[mp].next != 0 {
+						t.nodes[f].next = int32((mp + int(t.nodes[mp].next)) - f)
+					}
+					t.nodes[mp].next = int32(f - mp)
+					mp = f
+				}
+			} else { /* colliding node is in its own main position */
+				/* new node will go into free position */
+				if t.nodes[mp].next != 0 {
+					t.nodes[f].next = int32((mp + int(t.nodes[mp].next)) - f) /* chain new position */
+				}
+				t.nodes[mp].next = int32(f - mp)
+				mp = f
 			}
-			t.nodes[othern].next = int32(f - othern) /* rechain to point to 'f' */
-			t.nodes[f] = t.nodes[mp]                 /* copy colliding node into free pos. */
-			if t.nodes[mp].next != 0 {
-				t.nodes[f].next += int32(mp - f) /* correct 'next' */
-				t.nodes[mp].next = 0             /* now 'mp' is free */
-			}
+		} else {
 			setnilvalue(&t.nodes[mp].val)
-		} else { /* colliding node is in its own main position */
-			/* new node will go into free position */
-			if t.nodes[mp].next != 0 {
-				t.nodes[f].next = int32((mp + int(t.nodes[mp].next)) - f) /* chain new position */
-			}
-			t.nodes[mp].next = int32(f - mp)
-			mp = f
 		}
 	}
 	setnodekeyMode(&t.nodes[mp], key, mode)
@@ -637,7 +656,8 @@ func luaH_set(L *State, t *Table, key *Value) *Value {
 func luaH_setval(L *State, t *Table, key, value *Value) {
 	mode := t.syncWeakMode()
 	slot := luaH_set(L, t, key)
-	if mode == 0 && !ttisnil(value) && value.tt&BIT_WEAK == 0 {
+	t.modeCached = false
+	if mode == 0 && !ttisnil(value) && value.tt&BIT_WEAK == 0 && !t.isMT {
 		*slot = *value
 		if key.tt&BIT_ISCOLLECTABLE != 0 && ttypetag(key) != LUA_VSHRSTR && len(t.nodes) > 0 {
 			luaH_strengthenSlotKey(t, slot)
@@ -645,6 +665,10 @@ func luaH_setval(L *State, t *Table, key, value *Value) {
 		return
 	}
 	luaH_setvalSlow(t, slot, value, mode)
+	if t.isMT {
+		t.flags = 0
+		syncMetatableUsers(t)
+	}
 }
 
 func luaH_strengthenSlotKey(t *Table, slot *Value) {
@@ -674,7 +698,7 @@ func luaH_setvalSlow(t *Table, slot, value *Value, mode byte) {
 
 // luaH_setSlotVal writes value into an already-located non-empty slot of t.
 func luaH_setSlotVal(t *Table, slot, value *Value) {
-	if t.metatable == nil && uint8(value.tt-1) < BIT_WEAK-1 {
+	if t.metatable == nil && !t.isMT && uint8(value.tt-1) < BIT_WEAK-1 {
 		*slot = *value
 	} else {
 		luaH_setSlotValSlow(t, slot, value)
@@ -692,6 +716,11 @@ func luaH_setSlotValSlow(t *Table, slot, value *Value) {
 			idx := (sp - first) / unsafe.Sizeof(t.nodes[0])
 			weakenNodeKey(&t.nodes[idx])
 		}
+	}
+	if t.isMT {
+		t.flags = 0
+		t.modeCached = false
+		syncMetatableUsers(t)
 	}
 }
 
@@ -777,4 +806,9 @@ func floatToIntEq(n float64) (int64, bool) {
 
 // luaH_setmetatable sets (or clears) the metatable of a table.
 // FLAG: trivial Go helper; not a C ltable.c symbol (field write elsewhere).
-func luaH_setmetatable(t *Table, mt *Table) { t.metatable = mt }
+func luaH_setmetatable(t *Table, mt *Table) {
+	if mt != nil {
+		mt.isMT = true
+	}
+	t.metatable = mt
+}

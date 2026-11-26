@@ -101,7 +101,7 @@ static int cdl_fmt_fail(cdl_SB *b) {
 }
 
 /* ---- luaO_utf8esc (lobject.c), for %U ---- */
-#define CDL_UTF8BUFFSZ 8
+#define CDL_UTF8BUFFSZ 16
 static int cdl_utf8esc(char *buff, unsigned long x) {
   int n = 1; /* bytes put in the buffer, backwards */
   if (x < 0x80) { /* ascii? */
@@ -112,7 +112,7 @@ static int cdl_utf8esc(char *buff, unsigned long x) {
       buff[CDL_UTF8BUFFSZ - (n++)] = (char)(0x80 | (x & 0x3f));
       x >>= 6;         /* remove the bits just added */
       mfb >>= 1;       /* one less bit available in the first byte */
-    } while (x > mfb); /* still needs continuation bytes? */
+    } while (mfb > 0 && x > mfb); /* guard against 64-bit unsigned long underflow */
     buff[CDL_UTF8BUFFSZ - n] = (char)((~mfb << 1) | x); /* the first byte */
   }
   return n;
@@ -120,15 +120,16 @@ static int cdl_utf8esc(char *buff, unsigned long x) {
 
 /*
 ** cdl_vformat renders fmt/argp the way luaO_pushvfstring does.  It
-** answers 0 on success (with the text in *out, malloc'd), 1 when the
-** format names an option Lua does not have, and -1 when it ran out of
-** memory.  *opt is then the offending character.
+** answers 0 on success (with the text in *out, malloc'd, and byte length
+** in *outlen), 1 when the format names an option Lua does not have, and
+** -1 when it ran out of memory.  *opt is then the offending character.
 */
 static int cdl_vformat(lua_State *L, const char *fmt, va_list argp, char **out,
-                       int *opt) {
+                       size_t *outlen, int *opt) {
   cdl_SB b;
   b.p = NULL;
   b.len = b.cap = 0;
+  *outlen = 0;
   while (*fmt != 0) {
     const char *e = strchr(fmt, '%');
     if (e == NULL) { /* no more '%': the rest is literal */
@@ -136,9 +137,11 @@ static int cdl_vformat(lua_State *L, const char *fmt, va_list argp, char **out,
       break;
     }
     if (e > fmt && !cdl_sb_put(&b, fmt, (size_t)(e - fmt))) return cdl_fmt_fail(&b);
-    if (e[1] == 0) { /* a trailing '%' with nothing after it */
-      if (!cdl_sb_put(&b, "%", 1)) return cdl_fmt_fail(&b);
-      break;
+    if (e[1] == 0) { /* trailing '%': invalid option '%<\0>' (lobject.c) */
+      *opt = 0;
+      free(b.p);
+      *out = NULL;
+      return 1;
     }
     switch (e[1]) {
       case 's': {
@@ -148,8 +151,13 @@ static int cdl_vformat(lua_State *L, const char *fmt, va_list argp, char **out,
         break;
       }
       case 'c': {
-        char c = (char)(unsigned char)va_arg(argp, int);
-        if (!cdl_sb_put(&b, &c, 1)) return cdl_fmt_fail(&b);
+        unsigned char uc = (unsigned char)(char)va_arg(argp, int);
+        if (uc >= 0x20 && uc <= 0x7e) {
+          char c = (char)uc;
+          if (!cdl_sb_put(&b, &c, 1)) return cdl_fmt_fail(&b);
+        } else {
+          if (!cdl_sb_printf(&b, "<\\%d>", (int)uc)) return cdl_fmt_fail(&b);
+        }
         break;
       }
       case 'd': {
@@ -163,13 +171,15 @@ static int cdl_vformat(lua_State *L, const char *fmt, va_list argp, char **out,
         break;
       }
       case 'f': {
-        /* LUAI_NUMFFORMAT, plus the ".0" C adds when the result looks
-           like an integer (tostringbuff in lobject.c) */
+        /* LUAI_NUMFFORMAT, plus locale decpoint + '0' when it looks like an int */
         double d = (double)va_arg(argp, lua_Number);
         size_t at = b.len;
         if (!cdl_sb_printf(&b, "%.14g", d)) return cdl_fmt_fail(&b);
         if (strspn(b.p + at, "-0123456789") == b.len - at) {
-          if (!cdl_sb_put(&b, ".0", 2)) return cdl_fmt_fail(&b);
+          const char *dp = cdl_decpoint();
+          if (dp == NULL || dp[0] == 0) dp = ".";
+          if (!cdl_sb_put(&b, dp, strlen(dp))) return cdl_fmt_fail(&b);
+          if (!cdl_sb_put(&b, "0", 1)) return cdl_fmt_fail(&b);
         }
         break;
       }
@@ -204,17 +214,17 @@ static int cdl_vformat(lua_State *L, const char *fmt, va_list argp, char **out,
     b.p[0] = 0;
   }
   *out = b.p;
+  *outlen = b.len;
   return 0;
 }
 
 const char *lua_pushvfstring(lua_State *L, const char *fmt, va_list ap) {
   char *out = NULL;
+  size_t outlen = 0;
   int opt = 0;
-  int st = cdl_vformat(L, fmt, ap, &out, &opt);
+  int st = cdl_vformat(L, fmt, ap, &out, &outlen, &opt);
   if (st == 1) { /* an option Lua does not have: raise, as C does */
-    char msg[64];
-    snprintf(msg, sizeof msg, "invalid option '%%%c' to 'lua_pushfstring'", opt);
-    cdl_runerror_cb(L, msg);
+    cdl_badopt_cb(L, opt);
     return NULL;
   }
   if (st != 0 || out == NULL) {
@@ -225,7 +235,7 @@ const char *lua_pushvfstring(lua_State *L, const char *fmt, va_list ap) {
      which stays valid while that value does, and out is freed here
      instead of being leaked or parked in a ring. */
   cdl_out_live++;
-  char *ret = cdl_pushlstring_cb(L, out, strlen(out));
+  char *ret = cdl_pushlstring_cb(L, out, outlen);
   free(out);
   cdl_out_live--;
   return ret;
@@ -253,15 +263,14 @@ static int cdl_err_live;
 int luaL_error(lua_State *L, const char *fmt, ...) {
   va_list ap;
   char *out = NULL;
+  size_t outlen = 0;
   int opt = 0;
   int st;
   va_start(ap, fmt);
-  st = cdl_vformat(L, fmt, ap, &out, &opt);
+  st = cdl_vformat(L, fmt, ap, &out, &outlen, &opt);
   va_end(ap);
   if (st == 1) {
-    char msg[64];
-    snprintf(msg, sizeof msg, "invalid option '%%%c' to 'lua_pushfstring'", opt);
-    cdl_error_prepare_cb(L, msg);
+    cdl_error_badopt_cb(L, opt);
     return cdl_error_throw_cb(L);
   }
   if (st != 0 || out == NULL) {
@@ -271,7 +280,7 @@ int luaL_error(lua_State *L, const char *fmt, ...) {
   /* Copy into the Lua stack first, free the scratch, then throw. A
      single callback that both pushed and threw would skip this free. */
   cdl_err_live++;
-  cdl_error_prepare_cb(L, out);
+  cdl_error_prepare_len_cb(L, out, outlen);
   free(out);
   cdl_err_live--;
   return cdl_error_throw_cb(L);
@@ -304,32 +313,12 @@ int cdl_test_error_round(lua_State *L, int n) {
 void cdl_test_install_warnf(lua_State *L, void *ud) { (void)L; (void)ud; }
 void *cdl_test_warn_ud_seen(void) { return NULL; }
 
-int lua_gc(lua_State *L, int what, ...) {
-  /* LUA_GC* from lua.h; repeated here so this file stands alone */
-  int a1 = 0, a2 = 0, a3 = 0;
-  va_list ap;
-  va_start(ap, what);
-  switch (what) {
-    case 5:  /* LUA_GCSTEP */
-    case 6:  /* LUA_GCSETPAUSE */
-    case 7:  /* LUA_GCSETSTEPMUL */
-    case 9:  /* LUA_GCISRUNNING */
-      a1 = va_arg(ap, int);
-      break;
-    case 10: /* LUA_GCGEN */
-      a1 = va_arg(ap, int);
-      a2 = va_arg(ap, int);
-      break;
-    case 11: /* LUA_GCINC */
-      a1 = va_arg(ap, int);
-      a2 = va_arg(ap, int);
-      a3 = va_arg(ap, int);
-      break;
-    default:
-      break;
-  }
-  va_end(ap);
-  return cdl_gc_cb(L, what, a1, a2, a3);
+const char lua_ident[] =
+    "$LuaVersion: Lua 5.3.4  Copyright (C) 1994-2017 Lua.org, PUC-Rio $"
+    "$LuaAuthors: R. Ierusalimschy, L. H. de Figueiredo, W. Celes $";
+
+int lua_gc(lua_State *L, int what, int data) {
+  return cdl_gc_cb(L, what, data, 0, 0);
 }
 
 /* The allocator an extension gets from lua_getallocf: PUC-Lua's own
@@ -403,6 +392,31 @@ size_t cdl_strftime (char *buf, size_t maxsize, const char *fmt,
   if (stm == NULL)
     return (size_t)-1;
   return strftime(buf, maxsize, fmt, stm);
+}
+
+long long cdl_mktime (int *sec, int *min, int *hour, int *mday, int *mon,
+                      int *year, int *wday, int *yday, int *isdst) {
+  struct tm ts;
+  time_t t;
+  memset(&ts, 0, sizeof(ts));
+  ts.tm_sec = *sec;
+  ts.tm_min = *min;
+  ts.tm_hour = *hour;
+  ts.tm_mday = *mday;
+  ts.tm_mon = *mon;
+  ts.tm_year = *year;
+  ts.tm_isdst = *isdst;
+  t = mktime(&ts);
+  *sec = ts.tm_sec;
+  *min = ts.tm_min;
+  *hour = ts.tm_hour;
+  *mday = ts.tm_mday;
+  *mon = ts.tm_mon;
+  *year = ts.tm_year;
+  *wday = ts.tm_wday;
+  *yday = ts.tm_yday;
+  *isdst = ts.tm_isdst;
+  return (long long)t;
 }
 
 

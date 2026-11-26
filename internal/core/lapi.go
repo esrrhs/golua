@@ -34,12 +34,22 @@ func index2value(L *State, idx int) *Value {
 			return &L.stack[o]
 		}
 		return &L.g.nilValue
-	} else if !ispseudo(idx) { /* negative index */
-		return &L.stack[L.top+idx]
+	} else if !ispseudo(idx) { /* negative or zero index */
+		if idx == 0 {
+			return &L.g.nilValue
+		}
+		o := L.top + idx
+		if o <= ci.funcIdx {
+			return &L.g.nilValue
+		}
+		return &L.stack[o]
 	} else if idx == LUA_REGISTRYINDEX {
 		return &L.g.registry
 	} else { /* upvalues */
 		i := LUA_REGISTRYINDEX - idx
+		if i < 1 || i > MAXUPVAL+1 {
+			return &L.g.nilValue
+		}
 		if ttislcf(&L.stack[ci.funcIdx]) {
 			return &L.g.nilValue /* light C function has no upvalues */
 		}
@@ -108,12 +118,19 @@ func (L *State) GetTop() int { return L.top - (L.ci.funcIdx + 1) }
 func (L *State) SetTop(idx int) {
 	oldTop := L.top
 	if idx >= 0 {
-		for L.top < L.ci.funcIdx+1+idx {
+		newTop := L.ci.funcIdx + 1 + idx
+		if newTop > L.top {
+			L.checkStack(newTop - L.top)
+		}
+		for L.top < newTop {
 			setnilvalue(&L.stack[L.top])
 			L.top++
 		}
-		L.top = L.ci.funcIdx + 1 + idx
+		L.top = newTop
 	} else {
+		if -(idx + 1) > L.GetTop() {
+			panic("invalid new top")
+		}
 		L.top += idx + 1 /* 'subtract' index (index is negative) */
 	}
 	if L.top < oldTop && !isLua(L.ci) {
@@ -191,7 +208,7 @@ func reverse(L *State, from, to int) {
 func (L *State) Rotate(idx, n int) {
 	t := L.top - 1           /* end of stack segment being rotated */
 	p := L.indexToStack(idx) /* start of segment */
-	if p < 0 {
+	if idx == 0 || p <= L.ci.funcIdx || p > t {
 		panic("index not in the stack") /* api_checkstackindex */
 	}
 	seg := t - p + 1
@@ -569,8 +586,10 @@ func luaV_gettable(L *State, t *Value, keyIdx, valIdx int) {
 	if ttistable(t) {
 		slot = luaH_get(L, hvalue(t), &L.stack[keyIdx])
 		if !ttisnil(slot) {
-			L.stack[valIdx] = slotVal(slot)
-			return
+			if sv := slotVal(slot); !ttisnil(&sv) {
+				L.stack[valIdx] = sv
+				return
+			}
 		}
 	} else {
 		slot = nil
@@ -588,10 +607,12 @@ func auxgetts(L *State, t *Value, str *TString) int {
 	if ttistable(t) {
 		slot = luaH_getstr(L, hvalue(t), str)
 		if !ttisnil(slot) {
-			L.checkStack(1)
-			L.stack[L.top] = slotVal(slot)
-			L.top++
-			return ttype(&L.stack[L.top-1])
+			if sv := slotVal(slot); !ttisnil(&sv) {
+				L.checkStack(1)
+				L.stack[L.top] = sv
+				L.top++
+				return ttype(&L.stack[L.top-1])
+			}
 		}
 	} else {
 		slot = nil
@@ -622,10 +643,12 @@ func (L *State) GetI(idx int, n int64) int {
 	if ttistable(t) {
 		slot = luaH_getint(hvalue(t), n)
 		if !ttisnil(slot) {
-			L.checkStack(1)
-			L.stack[L.top] = slotVal(slot)
-			L.top++
-			return ttype(&L.stack[L.top-1])
+			if sv := slotVal(slot); !ttisnil(&sv) {
+				L.checkStack(1)
+				L.stack[L.top] = sv
+				L.top++
+				return ttype(&L.stack[L.top-1])
+			}
 		}
 	} else {
 		slot = nil
@@ -871,6 +894,7 @@ func (L *State) SetMetaTable(idx int) int {
 			panic("table expected")
 		}
 		mt = hvalue(mtv)
+		mt.isMT = true
 	}
 	switch ttype(v) { /* ttnov */
 	case LUA_TTABLE:
@@ -911,24 +935,24 @@ func (L *State) SetUserValue(idx, n int) int {
 // GetGlobal pushes the value of a global (lua_getglobal → auxgetstr on _G).
 func (L *State) GetGlobal(name string) int {
 	reg := hvalue(&L.g.registry)
-	gt := luaH_getint(reg, LUA_RIDX_GLOBALS)
-	return auxgetstr(L, gt, name)
+	gt := slotVal(luaH_getint(reg, LUA_RIDX_GLOBALS))
+	return auxgetstr(L, &gt, name)
 }
 
 // SetGlobal pops a value and assigns it to a global (lua_setglobal → auxsetstr).
 func (L *State) SetGlobal(name string) {
 	reg := hvalue(&L.g.registry)
-	gt := luaH_getint(reg, LUA_RIDX_GLOBALS)
-	auxsetstr(L, gt, name)
+	gt := slotVal(luaH_getint(reg, LUA_RIDX_GLOBALS))
+	auxsetstr(L, &gt, name)
 }
 
 func (L *State) rawGetRegistryGlobals() *Table {
 	reg := hvalue(&L.g.registry)
-	slot := luaH_getint(reg, LUA_RIDX_GLOBALS)
-	if !ttistable(slot) {
+	slot := slotVal(luaH_getint(reg, LUA_RIDX_GLOBALS))
+	if !ttistable(&slot) {
 		panic("globals table missing")
 	}
-	return hvalue(slot)
+	return hvalue(&slot)
 }
 
 // SetGlobalValue sets a global from a Go value.
@@ -984,6 +1008,9 @@ func (L *State) callK(nargs, nresults int, k bool) {
 	if nargs+1 > L.GetTop() {
 		panic("not enough elements in the stack")
 	}
+	if nresults > nargs+1 {
+		L.checkStack(nresults - (nargs + 1))
+	}
 	funcIdx := L.top - (nargs + 1)
 	if k && yieldable(L) { /* C: k != NULL && L->nny == 0 */
 		luaD_call(L, funcIdx, nresults)
@@ -1023,10 +1050,16 @@ func (L *State) pcallK(nargs, nresults, msgh int, k bool) int {
 	if nargs+1 > L.GetTop() {
 		panic("not enough elements in the stack")
 	}
+	if nresults > nargs+1 {
+		L.checkStack(nresults - (nargs + 1))
+	}
 	funcIdx := L.top - (nargs + 1)
 	var ef int
 	if msgh != 0 {
-		ef = L.indexToAbs(msgh)
+		ef = L.indexToStack(msgh)
+		if ef <= L.ci.funcIdx || ef >= L.top {
+			panic("invalid stack index for error handler")
+		}
 	}
 	var status int
 	if k && yieldable(L) {
@@ -1034,33 +1067,46 @@ func (L *State) pcallK(nargs, nresults, msgh int, k bool) int {
 		ci.oldErrFunc = L.errfunc
 		L.errfunc = ef
 		setoah(&ci.callstatus, L.allowhook)
+		ci.callstatus |= CIST_YPCALL
 		ci.ypcall = true /* CIST_YPCALL */
 		status = LUA_OK
-		oldNCcalls := L.nCcalls
+		savedLocal := L.nCcalls - L.baseCcalls
 		func() {
 			L.errorJmp++ /* C: resume's errorJmp covers unprotected call */
 			defer func() {
 				L.errorJmp--
-				L.nCcalls = oldNCcalls
 				r := recover()
 				if r == nil {
 					return
 				}
-				e, ok := r.(*luaError)
-				if !ok {
-					panic(r) /* yieldAbort / migrateAbort / closeSignal */
+				switch x := r.(type) {
+				case *yieldAbort, *migrateAbort, *closeSignal:
+					panic(x)
+				case *luaError:
+					L.nCcalls = L.baseCcalls + savedLocal
+					status = x.status
+					/* re-push like rawRunProtected: a Go defer may have popped it */
+					if L.top >= len(L.stack) {
+						L.reallocStack(len(L.stack) + EXTRA_STACK)
+					}
+					L.stack[L.top] = x.value
+					L.top++
+				default:
+					L.nCcalls = L.baseCcalls + savedLocal
+					status = LUA_ERRRUN
+					if L.top >= len(L.stack) {
+						L.reallocStack(len(L.stack) + EXTRA_STACK)
+					}
+					var v Value
+					setsvalue(&v, luaS_newlstr(L, fmt.Sprintf("%v", r)))
+					L.stack[L.top] = v
+					L.top++
 				}
-				status = e.status
-				/* re-push like rawRunProtected: a Go defer may have popped it */
-				if L.top >= len(L.stack) {
-					L.reallocStack(len(L.stack) + EXTRA_STACK)
-				}
-				L.stack[L.top] = e.value
-				L.top++
 			}()
 			luaD_call(L, funcIdx, nresults) /* bare call, not luaD_pcall */
 		}()
 		ci.ypcall = false
+		ci.callstatus &^= CIST_YPCALL
 		L.errfunc = ci.oldErrFunc
 		if status != LUA_OK {
 			/* ldo.c recover (finish interrupted protected call) */
@@ -1112,8 +1158,27 @@ func (L *State) LoadBytesMode(data []byte, chunkname, mode string) error {
 func (L *State) LoadStream(first []byte, more func() []byte, chunkname, mode string) error {
 	var dyd Dyndata
 	oldtop := L.top
-	incnny(L) /* cannot yield during parsing */
-	status := L.rawRunProtected(func() {
+	incnny(L) /* cannot yield during parsing (ldo.c luaD_protectedparser) */
+	status := luaD_pcall(L, func() {
+		if len(first) == 0 && more != nil {
+			p := more()
+			if len(p) == 0 {
+				more = nil
+			} else {
+				first = p
+			}
+		}
+		if len(first) > 0 && first[0] == dmpSignature[0] {
+			checkLoadMode(L, mode, "binary")
+			cl := luaU_undumpStream(L, append([]byte(nil), first...), more, chunkname)
+			luaF_initupvals(L, cl)
+			if cl.nupvalues >= 1 {
+				var gt Value
+				sethvalue(&gt, L.rawGetRegistryGlobals())
+				setobj(upvalValue(cl.upvals[0]), &gt)
+			}
+			return
+		}
 		checkLoadMode(L, mode, "text")
 		cl := luaY_parser(L, first, &dyd, chunkname, more)
 		if cl.nupvalues >= 1 {
@@ -1125,15 +1190,17 @@ func (L *State) LoadStream(first []byte, more func() []byte, chunkname, mode str
 		L.checkStack(1)
 		setclLvalue(&L.stack[L.top], cl)
 		L.top++
-	})
+	}, oldtop, L.errfunc)
 	decnny(L)
 	if status != LUA_OK {
+		var errVal Value
 		msg := ""
 		if L.top > oldtop {
-			msg = valueToStr(&L.stack[L.top-1])
+			errVal = L.stack[L.top-1]
+			msg = valueToStr(&errVal)
 		}
 		L.top = oldtop
-		return &LuaError{Status: status, Message: msg}
+		return &LuaError{Status: status, Message: msg, Value: errVal, HasValue: true}
 	}
 	return nil
 }
@@ -1177,8 +1244,10 @@ func (L *State) LoadFileMode(path, mode string) error {
 }
 
 // skipFileComment drops a leading UTF-8 BOM and, when what follows starts
-// with '#', the rest of that first line, keeping the newline so that line
-// numbers stay correct (skipBOM/skipcomment in lauxlib.c).
+// with '#', the rest of that first line, keeping the newline for text chunks
+// so line numbers stay correct, or dropping the newline too when immediately
+// followed by LUA_SIGNATURE[0] (precompiled binary chunk with a shebang,
+// matching lauxlib.c luaL_loadfilex).
 func skipFileComment(data []byte) []byte {
 	const bom = "\xEF\xBB\xBF"
 	if len(data) >= len(bom) && string(data[:len(bom)]) == bom {
@@ -1188,6 +1257,9 @@ func skipFileComment(data []byte) []byte {
 		i := 0
 		for i < len(data) && data[i] != '\n' {
 			i++
+		}
+		if i+1 < len(data) && data[i+1] == dmpSignature[0] {
+			return data[i+1:]
 		}
 		return data[i:] /* keep the newline, if any */
 	}
@@ -1230,8 +1302,10 @@ func (L *State) DoFile(path string) error {
 
 // LuaError is the error returned by the Go-facing helpers.
 type LuaError struct {
-	Status  int
-	Message string
+	Status   int
+	Message  string
+	Value    Value
+	HasValue bool
 }
 
 func (e *LuaError) Error() string { return e.Message }
@@ -1248,9 +1322,17 @@ func (L *State) Error() int {
 
 // Arith performs arithmetic op on the stack (lua_arith).
 func (L *State) Arith(op int) {
+	if op < LUA_OPADD || op > LUA_OPBNOT {
+		panic("invalid option")
+	}
 	if op == LUA_OPUNM || op == LUA_OPBNOT {
+		if L.GetTop() < 1 {
+			panic("not enough elements in the stack")
+		}
 		L.CheckStack(1)
 		L.PushValue(-1) /* unary: fake 2nd operand */
+	} else if L.GetTop() < 2 {
+		panic("not enough elements in the stack")
 	}
 	res := L.top - 2
 	luaO_arith(L, op, &L.stack[L.top-2], &L.stack[L.top-1], res)
@@ -1277,15 +1359,16 @@ func (L *State) Compare(idx1, idx2, op int) bool {
 }
 
 // StringToNumber converts s and pushes the number (lua_stringtonumber).
-// Returns the size of the string plus one on success, or 0 on failure —
-// matching C's return of (e - s) + 1 from luaO_str2num.
+// Returns the size of the NUL-terminated string plus one on success, or 0 on
+// failure — matching C's return of (e - s) + 1 from luaO_str2num.
 func (L *State) StringToNumber(s string) int {
 	L.checkStack(1)
-	if !luaO_str2num(s, &L.stack[L.top]) {
+	cs := luaCStr(s)
+	if !luaO_str2num(cs, &L.stack[L.top]) {
 		return 0
 	}
 	L.top++
-	return len(s) + 1
+	return len(cs) + 1
 }
 
 // GetUpvalue pushes upvalue n of the function at funcindex (lua_getupvalue).
@@ -1388,6 +1471,10 @@ func (L *State) Next(idx int) bool {
 	if !ttistable(t) {
 		panic("table expected")
 	}
+	if L.GetTop() < 1 {
+		panic("not enough elements in the stack")
+	}
+	L.checkStack(1)
 	keyIdx := L.top - 1
 	if luaH_next(L, hvalue(t), keyIdx) {
 		L.top++

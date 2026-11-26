@@ -164,12 +164,13 @@ func (L *State) OptString(arg int, def string) string {
 // NULL pointer in Go.
 func (L *State) CheckOption(arg int, def string, lst []string) int {
 	name := L.OptString(arg, def)
+	cname := luaCStr(name)
 	for i, s := range lst {
-		if s == name {
+		if s == cname {
 			return i
 		}
 	}
-	return L.ArgError(arg, fmt.Sprintf("invalid option '%s'", name))
+	return L.ArgError(arg, fmt.Sprintf("invalid option '%s'", cname))
 }
 
 func (L *State) intError(arg int) {
@@ -700,7 +701,7 @@ func (B *Buffer) PushResultSize(sz int) {
 
 // PrepBuffSize is luaL_prepbuffsize: returns a slice of at least sz free bytes.
 func (B *Buffer) PrepBuffSize(sz int) []byte {
-	if sz <= B.size-B.n {
+	if !B.cblock && sz <= B.size-B.n {
 		return B.initb[B.n:]
 	}
 	return B.growRoom(sz)
@@ -794,10 +795,10 @@ func (L *State) globalFuncName(obj *Value) (string, bool) {
 // 'ar' the way a traceback line does.
 func (L *State) funcName(ar *dbAr, obj *Value) string {
 	if name, ok := L.globalFuncName(obj); ok { /* try a global name first */
-		return fmt.Sprintf("function '%s'", name)
+		return fmt.Sprintf("function '%s'", luaCStr(name))
 	}
 	if ar.namewhat != "" { /* is there a name from the code? */
-		return fmt.Sprintf("%s '%s'", ar.namewhat, ar.name)
+		return fmt.Sprintf("%s '%s'", ar.namewhat, luaCStr(ar.name))
 	}
 	switch ar.what {
 	case "main":
@@ -837,7 +838,7 @@ func (L *State) stackTraceback(L1 *State, msg string, hasMsg bool, level int) st
 		limit2show = tracebackLevels1
 	}
 	if hasMsg { /* 'if (msg)' in C: a NULL pointer, not an empty string */
-		sb.WriteString(msg)
+		sb.WriteString(luaCStr(msg))
 		sb.WriteByte('\n')
 	}
 	sb.WriteString("stack traceback:")
@@ -1000,21 +1001,29 @@ func (L *State) OpenLib(libname string, l []Reg, nup int) {
 // GSub (luaL_gsub)
 // ---------------------------------------------------------------------
 
+// AddGSub appends s to B with every literal occurrence of p replaced by r
+// (luaL_addgsub). Writes directly into B without pushing onto L's stack.
+func (B *Buffer) AddGSub(s, p, r string) {
+	if len(p) > 0 {
+		for {
+			i := strings.Index(s, p)
+			if i < 0 {
+				break
+			}
+			B.AddString(s[:i])
+			B.AddString(r)
+			s = s[i+len(p):]
+		}
+	}
+	B.AddString(s)
+}
+
 // GSub replaces every occurrence of p in s with r, pushes the result,
 // and returns it (luaL_gsub).
 func (L *State) GSub(s, p, r string) string {
 	var b Buffer
 	L.BuffInit(&b)
-	for {
-		i := strings.Index(s, p)
-		if i < 0 {
-			break
-		}
-		b.AddString(s[:i]) /* push prefix */
-		b.AddString(r)     /* push replacement in place of pattern */
-		s = s[i+len(p):]   /* continue after p */
-	}
-	b.AddString(s) /* push last suffix */
+	b.AddGSub(s, p, r)
 	b.PushResult()
 	out, _ := L.ToString(-1)
 	return out

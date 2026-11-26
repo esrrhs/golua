@@ -287,21 +287,32 @@ func cgoUnpark() {
 	cgoMu.Unlock()
 }
 
+func init() {
+	yieldParkHook = cgoPark
+	yieldUnparkHook = cgoUnpark
+}
+
 // cgoFree releases p now when no cgo call is in progress, and otherwise
 // queues it until every active call has returned or parked.
+// Enqueues and stores cgoDeferN *before* reading cgoBusyLocked so Dekker's
+// sequential-consistency ordering with cgoSolo.Store(0) -> cgoDeferN.Load()
+// in cgoLeave guarantees no deferred free is ever stranded.
 func cgoFree(p unsafe.Pointer) {
 	if p == nil {
 		return
 	}
 	cgoMu.Lock()
-	if !cgoBusyLocked() {
-		cgoMu.Unlock()
-		C.free(p)
-		cgoFreed.Add(1)
-		return
-	}
 	cgoDefer = append(cgoDefer, p)
 	cgoDeferN.Store(int32(len(cgoDefer)))
+	if !cgoBusyLocked() {
+		batch := cgoDefer
+		cgoDefer = cgoDeferSpare
+		cgoDeferSpare = nil
+		cgoDeferN.Store(0)
+		cgoMu.Unlock()
+		cgoFlushBatch(batch)
+		return
+	}
 	cgoMu.Unlock()
 }
 

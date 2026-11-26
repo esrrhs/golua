@@ -183,7 +183,13 @@ type globalState struct {
 	// without cgo.
 	cstateMu sync.Mutex
 	cstates  []*cstateBlock
+
+	// id uniquely identifies this globalState so process-wide weak-table
+	// maintenance only touches tables owned by the active State.
+	id uint32
 }
+
+var nextGlobalStateID atomic.Uint32
 
 // State is the Go equivalent of lua_State.
 type State struct {
@@ -216,6 +222,8 @@ type State struct {
 	// "external hook" for one and the hook table's entry for the
 	// other.
 	hookExternal bool
+	cHook        unsafe.Pointer // C lua_Hook pointer installed via lua_sethook
+	interrupted  atomic.Bool
 
 	top       int // first free slot in the stack
 	stack     []Value
@@ -225,11 +233,12 @@ type State struct {
 
 	openupval []*UpVal // open upvalues of this stack
 
-	errfunc  int    // current error handling function (stack index)
-	errorJmp int    // nesting of recover points (C: L->errorJmp chain)
-	nCcalls  uint16 // number of nested C calls (lstate.h 5.3.4)
-	nny      uint16 // number of non-yieldable calls in stack
-	nci      int
+	errfunc    int    // current error handling function (stack index)
+	errorJmp   int    // nesting of recover points (C: L->errorJmp chain)
+	nCcalls    uint16 // number of nested C calls (lstate.h 5.3.4)
+	baseCcalls uint16 // resumer's nCcalls at start of current resume
+	nny        uint16 // number of non-yieldable calls in stack
+	nci        int
 
 	ciPool []*CallInfo
 
@@ -248,7 +257,8 @@ type State struct {
 	// fastYield is set when a synchronous yield has unwound back to
 	// Resume. The yielding C frame is still L.ci; the next resume
 	// finishes it and continues the caller.
-	fastYield bool
+	fastYield    bool
+	inResumeSync bool // true only while resumeSync is on the Go stack to catch migrateAbort
 	// inVM is true while luaV_execute is on the stack. A nested
 	// luaD_call from there (a metamethod, a __close) cannot stay on
 	// the resumer's goroutine: the yield would have to come back into
@@ -343,6 +353,7 @@ const (
 	reqClose    = 1
 	reqContinue = 2 // finish a C call that was migrated onto the goroutine
 	reqReexec   = 3 // re-execute the current Lua frame on the goroutine
+	reqUnroll   = 4 // unroll a fastYield-suspended coroutine promoted onto the goroutine
 )
 
 // closeSignal unwinds a child coroutine goroutine on state Close.
@@ -561,6 +572,7 @@ func NewState() *State {
 	   generational/incremental mode switch. */
 	g.gcPause = LUAI_GCPAUSE
 	g.gcStepMul = LUAI_GCMUL
+	g.id = nextGlobalStateID.Add(1)
 	g.nilValue = Value{tt: LUA_VNIL}
 	g.strt = newStringTable()
 	/* f_luaopen (lstate.c): stack_init, init_registry, luaS_init,
@@ -626,8 +638,11 @@ func (g *globalState) closeAllThreads(skip *State) {
 		var kids []*State
 		gcThrMu.Lock()
 		for i := range gcThrs {
-			th := gcThrs[i].Value()
-			if th == nil || th.g != g || th.isMain || th.dead || th == skip {
+			if gcThrs[i].g != g {
+				continue
+			}
+			th := gcThrs[i].w.Value()
+			if th == nil || th.isMain || th.dead || th == skip {
 				continue
 			}
 			kids = append(kids, th)
@@ -701,12 +716,7 @@ func (L *State) NewThread() *State {
 	L1 := &State{g: g}
 	L1.isMain = false
 	L1.allowhook = 1
-	/* FLAG: C preinit_thread leaves status=LUA_OK; Go uses LUA_YIELD so
-	   coroutine.status sees "suspended" before first resume (C reaches
-	   the same label via LUA_OK + gettop!=0 after coroutine.create).
-	   lua_status / State.Status therefore differs from C on a bare
-	   lua_newthread with an empty stack. */
-	L1.status = LUA_YIELD
+	L1.status = LUA_OK
 	L1.started = false
 	L1.nCcalls = 0
 	L1.nny = 1 /* preinit_thread: non-yieldable until lua_resume clears it */
@@ -732,6 +742,7 @@ func (L *State) NewThread() *State {
 	L1.basehookcount = L.basehookcount
 	L1.hookcount = L.basehookcount /* resethookcount(L1) */
 	L1.hookExternal = L.hookExternal
+	L1.cHook = L.cHook
 	/* C memcpy(lua_getextraspace(L1), mainthread, LUA_EXTRASPACE).
 	   Go lazy-allocates cstate on first C hand-off; no extraspace inherit
 	   here (FLAG/Med: cgo extensions relying on inherit break). */
@@ -766,11 +777,15 @@ func (L *State) coMain() {
 		var status int
 		var closed bool
 		if req.kind == reqContinue {
+			L.baseCcalls = uint16(req.ccalls)
 			L.nCcalls = uint16(req.ccalls)
 			status, closed = L.finishMigrated()
 		} else if req.kind == reqReexec {
+			L.baseCcalls = uint16(req.ccalls)
 			L.nCcalls = uint16(req.ccalls)
 			status, closed = L.reexec()
+		} else if req.kind == reqUnroll {
+			status, closed = L.coUnroll(req.args, req.ccalls)
 		} else {
 			status, closed = L.coRun(req.args, req.ccalls)
 		}
@@ -842,12 +857,33 @@ func (L *State) coRun(args []Value, ccalls int) (status int, closed bool) {
 	   C then bumps 'nCcalls' once more and calls the body with
 	   'ccall(..., 0)', so a running coroutine sits at
 	   getCcalls(from) + 1.  Here luaD_call supplies that +1. */
+	L.baseCcalls = uint16(ccalls)
 	L.nCcalls = uint16(ccalls)
 	if L.top == 1 {
 		// function was reset: use the pending function
 		L.stack[0] = L.prevFunc
 	}
 	luaD_call(L, 0, LUA_MULTRET)
+	L.co.vals = append(L.co.vals[:0], L.stack[:L.top]...)
+	return status, false
+}
+
+func (L *State) coUnroll(args []Value, ccalls int) (status int, closed bool) {
+	status = LUA_OK
+	L.errorJmp++
+	defer func() {
+		L.errorJmp--
+		if r := recover(); r != nil {
+			status, closed = L.recoverCo(r)
+		}
+	}()
+	L.baseCcalls = uint16(ccalls)
+	L.nCcalls = uint16(ccalls + 1)
+	narg := len(args)
+	L.checkStack(narg)
+	copy(L.stack[L.top:], args)
+	L.top += narg
+	L.unroll()
 	L.co.vals = append(L.co.vals[:0], L.stack[:L.top]...)
 	return status, false
 }
@@ -879,18 +915,42 @@ func (L *State) resetThreadStatus(status int) int {
 // Resume resumes a coroutine with nargs values on top of L.
 func (L *State) Resume(from *State, nargs int) int {
 	co := L
+	popArgs := func() {
+		if nargs > 0 && co.top >= nargs {
+			co.top -= nargs
+		}
+	}
 	if co.isMain {
+		popArgs()
 		return resumeError(co, "cannot resume non-suspended coroutine")
 	}
 	switch co.status {
 	case LUA_OK:
 		if co.dead {
+			popArgs()
 			return resumeError(co, "cannot resume dead coroutine")
 		}
-		return resumeError(co, "cannot resume non-suspended coroutine")
+		if co.started || co.ci != &co.baseCI {
+			popArgs()
+			return resumeError(co, "cannot resume non-suspended coroutine")
+		}
+		if co.top <= nargs || (co.top == nargs+1 && ttisnil(&co.stack[0])) {
+			popArgs()
+			return resumeError(co, "cannot resume dead coroutine")
+		}
 	case LUA_YIELD:
 	default:
+		popArgs()
 		return resumeError(co, "cannot resume dead coroutine")
+	}
+	ccalls := 0
+	if from != nil {
+		ccalls = int(from.nCcalls) /* getCcalls(from) */
+	}
+	if ccalls+1 >= LUAI_MAXCCALLS {
+		/* C's resume_error: pop nargs, push msg on resumed thread, preserve status */
+		popArgs()
+		return resumeError(co, "C stack overflow")
 	}
 	if !co.started {
 		/* Starting the coroutine. C finds the body at 'ci->func + 1',
@@ -923,15 +983,7 @@ func (L *State) Resume(from *State, nargs int) int {
 	co.parent = from
 	co.status = LUA_OK
 	oldnny := co.nny /* save "number of non-yieldable" calls (lua_resume) */
-	ccalls := 0
-	if from != nil {
-		ccalls = int(from.nCcalls) /* getCcalls(from) */
-	}
-	if ccalls >= LUAI_MAXCCALLS {
-		/* C's resume_error: message goes on the resumed thread */
-		return resumeError(co, "C stack overflow")
-	}
-	co.nny = 0 /* allow yields */
+	co.nny = 0       /* allow yields */
 	var resp resumeResp
 	if co.co.sync {
 		resp = co.resumeSync(ccalls)
@@ -1018,7 +1070,7 @@ func resumeError(L *State, msg string) int {
 // back one lands on the opcode itself. No effect once the coroutine
 // has been promoted, or outside the interpreter.
 func (L *State) migrateNested() {
-	if L.co == nil || !L.co.sync || !L.inVM {
+	if L.co == nil || !L.co.sync || !L.inResumeSync || !L.inVM {
 		return
 	}
 	if ci := L.ci; ci != nil && isLua(ci) && ci.savedpc > 0 {
@@ -1072,6 +1124,27 @@ func (L *State) fastYieldNow(nresults int) {
 	panic(&yieldAbort{})
 }
 
+// finishOp restores L.top = ci.top before re-entering luaV_execute on a
+// resumed Lua frame (ldo.c unroll → luaV_finishOp for OP_CALL/OP_TFORCALL).
+func (L *State) finishOp(ci *CallInfo) {
+	if !isLua(ci) || ci.savedpc <= 0 {
+		return
+	}
+	cl := clLvalue(&L.stack[ci.funcIdx])
+	if cl == nil || cl.p == nil || ci.savedpc > len(cl.p.code) {
+		return
+	}
+	inst := cl.p.code[ci.savedpc-1]
+	switch inst.Op {
+	case OP_CALL:
+		if inst.C-1 >= 0 { /* fixed nresults: restore frame top */
+			L.top = ci.top
+		}
+	case OP_TFORCALL:
+		L.top = ci.top
+	}
+}
+
 // unroll finishes whatever call is current, the way ldo.c's unroll does
 // after a yield. A Lua frame is executed. A Go frame with a continuation
 // runs that; any other Go frame is finished with the values already on
@@ -1084,6 +1157,7 @@ func (L *State) unroll() {
 			return
 		}
 		if isLua(ci) {
+			L.finishOp(ci)
 			luaV_execute(L, ci)
 			if L.fastYield {
 				return
@@ -1109,8 +1183,10 @@ func (L *State) unroll() {
 // the resume onto the coroutine goroutine and returns that goroutine's
 // response.
 func (L *State) resumeSync(ccalls int) (resp resumeResp) {
+	L.inResumeSync = true
 	L.errorJmp++ /* sync resume: same recover role as lua_resume's protected body */
 	defer func() {
+		L.inResumeSync = false
 		L.errorJmp--
 		r := recover()
 		if r == nil {
@@ -1138,6 +1214,13 @@ func (L *State) resumeSync(ccalls int) (resp resumeResp) {
 			resp.vals = L.co.vals
 		}
 	}()
+	if L.fastYield && L.hookmask != 0 {
+		L.fastYield = false
+		L.ensureAsync()
+		L.co.req <- resumeReq{kind: reqUnroll, args: L.co.args, ccalls: ccalls}
+		resp = <-L.co.resp
+		return
+	}
 	if !L.fastYield && (L.hookmask != 0 || !ttisLclosure(&L.stack[0])) {
 		// A Go body has to keep its stack across a yield. A hooked Lua
 		// body also stays asynchronous: hook calls expose every frame
@@ -1148,6 +1231,7 @@ func (L *State) resumeSync(ccalls int) (resp resumeResp) {
 	}
 	if L.fastYield {
 		L.fastYield = false
+		L.baseCcalls = uint16(ccalls)
 		L.nCcalls = uint16(ccalls + 1)
 		narg := len(L.co.args)
 		L.checkStack(narg)
@@ -1169,6 +1253,7 @@ func (L *State) resumeSync(ccalls int) (resp resumeResp) {
 	L.checkStack(n + 1)
 	copy(L.stack[1:], L.co.args)
 	L.top = 1 + n
+	L.baseCcalls = uint16(ccalls)
 	L.nCcalls = uint16(ccalls)
 	luaD_call(L, 0, LUA_MULTRET)
 	if L.fastYield {
@@ -1341,17 +1426,27 @@ func (L *State) Yield(nresults int) int {
 	   takes them off this thread's stack.  A continuation that counts
 	   with 'lua_gettop' -- PUC-Lua's own 'dofilecont' does -- must see
 	   the same stack here as there (test 'v2' below pins it). */
+	localDepth := uint16(1)
+	if L.nCcalls > L.baseCcalls {
+		localDepth = L.nCcalls - L.baseCcalls
+	}
 	L.top -= nresults
+	if yieldParkHook != nil {
+		yieldParkHook()
+	}
 	L.co.resp <- resumeResp{status: LUA_YIELD, vals: L.co.vals}
 	req := <-L.co.req /* wait for the next resume (or a close) */
+	if yieldUnparkHook != nil {
+		yieldUnparkHook()
+	}
 	if req.kind == reqClose {
 		panic(&closeSignal{}) /* unwind: the coroutine is being closed */
 	}
 	/* C's lua_resume runs on every resume, so the thread takes the C-call
-	   depth of whoever resumed it *now*: the resumer may be deeper in the
-	   stack than it was when this coroutine started.  'coRun' only runs
-	   once, so the depth is refreshed here. */
-	L.nCcalls = uint16(req.ccalls + 1)
+	   depth of whoever resumed it *now*, plus any active Go luaD_call
+	   frames parked on this goroutine that will decrement nCcalls on return. */
+	L.baseCcalls = uint16(req.ccalls)
+	L.nCcalls = uint16(req.ccalls) + localDepth
 	narg := len(req.args)
 	L.checkStack(narg)
 	copy(L.stack[L.top:], req.args)
@@ -1370,7 +1465,11 @@ func (L *State) Yield(nresults int) int {
 // Only cdlopen.go -- the cgo half -- can call a C function pointer, so
 // that is where the real one is installed; no other build can ever see a
 // frame with a continuation.
-var callContinuation func(L *State, ci *CallInfo, status int) int
+var (
+	callContinuation func(L *State, ci *CallInfo, status int) int
+	yieldParkHook    func()
+	yieldUnparkHook  func()
+)
 
 func (L *State) runContinuation(ci *CallInfo, status int) int {
 	if callContinuation == nil {
@@ -1401,16 +1500,16 @@ func (L *State) rawRunProtected(f func()) (status int) {
 	/* C saves 'nCcalls' around the setjmp: an error unwinds past the
 	   decrements in 'ccall', so without this the C-call depth would stay
 	   inflated and the next error would be reported as "error in error
-	   handling". */
-	oldNCcalls := L.nCcalls
+	   handling". Save relative to baseCcalls in case f() yields & resumes. */
+	savedLocal := L.nCcalls - L.baseCcalls
 	L.errorJmp++ /* chain error handler (C: L->errorJmp = &lj) */
 	defer func() {
 		L.errorJmp-- /* restore previous (C: L->errorJmp = lj.previous) */
-		L.nCcalls = oldNCcalls
 		r := recover()
 		if r == nil {
 			return
 		}
+		L.nCcalls = L.baseCcalls + savedLocal
 		switch x := r.(type) {
 		case *luaError:
 			status = x.status

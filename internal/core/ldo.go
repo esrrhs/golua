@@ -62,7 +62,16 @@ func luaD_throw(L *State, errcode int) {
 	/* thread has no error handler */
 	L.status = byte(errcode) /* mark it as dead */
 	g := L.g
-	/* C mainthread->errorJmp rethrow path omitted (goroutine SPEC). */
+	if g != nil && g.mainthread != nil && g.mainthread != L && g.mainthread.errorJmp > 0 {
+		/* ldo.c: main thread has a handler; copy error object and re-throw there */
+		mt := g.mainthread
+		if mt.top >= len(mt.stack) {
+			mt.reallocStack(len(mt.stack) + EXTRA_STACK)
+		}
+		mt.stack[mt.top] = v
+		mt.top++
+		panic(&luaError{status: errcode, value: v})
+	}
 	if g != nil && g.panic != nil { /* panic function? */
 		/* seterrorobj assumes EXTRA_STACK; grow if somehow exhausted */
 		if L.top >= len(L.stack) {
@@ -285,8 +294,8 @@ func adjust_varargs(L *State, p *Proto, actual int) int {
 
 // tryfuncTM is tryfuncTM (ldo.c): !ttisfunction(tm) → typeerror "call".
 func tryfuncTM(L *State, funcIdx int) {
-	tm := luaT_gettmbyobj(L, &L.stack[funcIdx], TM_CALL)
-	if !ttisfunction(tm) {
+	tm := slotVal(luaT_gettmbyobj(L, &L.stack[funcIdx], TM_CALL))
+	if !ttisfunction(&tm) {
 		luaG_typeerror(L, &L.stack[funcIdx], "call")
 		return
 	}
@@ -294,8 +303,8 @@ func tryfuncTM(L *State, funcIdx int) {
 	for p := L.top; p > funcIdx; p-- {
 		L.stack[p] = L.stack[p-1]
 	}
-	L.top++                /* slot ensured by caller */
-	L.stack[funcIdx] = *tm /* tag method is the new function to be called */
+	L.top++               /* slot ensured by caller */
+	L.stack[funcIdx] = tm /* tag method is the new function to be called */
 }
 
 // moveresults is moveresults (ldo.c). Returns 0 iff wanted == LUA_MULTRET.
@@ -393,7 +402,7 @@ func precallC(L *State, funcIdx, nresults int, f GoFunc) int {
 	}
 	/* Goroutine adaptation: migrate off the resumer before entering a
 	   non-yield Go function from a synchronous coroutine in the VM. */
-	if L.co != nil && L.co.sync && L.inVM &&
+	if L.co != nil && L.co.sync && L.inResumeSync && L.inVM &&
 		funcptr(f) != funcptr(coYield) {
 		ci.migrateFunc = f
 		panic(&migrateAbort{})
@@ -474,6 +483,10 @@ func stackerror(L *State) {
 // sync-yield: resume re-enters execute on the yielded frame without C's
 // unroll, so FRESH must not be applied on that path — see lvm.go).
 func luaD_call(L *State, funcIdx, nResults int) {
+	if L.interrupted.Load() {
+		L.interrupted.Store(false)
+		L.SetInterruptHook()
+	}
 	L.nCcalls++
 	if L.nCcalls >= LUAI_MAXCCALLS {
 		stackerror(L)

@@ -144,6 +144,9 @@ func (L *State) statePtrSlow() *C.lua_State {
 		panic("lua: out of memory for a lua_State handle")
 	}
 	C.memset(base, 0, C.size_t(luaExtraSpace)+C.size_t(size))
+	if !L.isMain && L.g != nil && L.g.mainthread != nil && L.g.mainthread.cstateBase != nil {
+		C.memcpy(base, L.g.mainthread.cstateBase, C.size_t(luaExtraSpace))
+	}
 	block := unsafe.Pointer(uintptr(base) + luaExtraSpace)
 	tok := &cstateBlock{base: base, g: L.g}
 	tok.id = registerState(L)
@@ -202,20 +205,28 @@ func cgoReleaseState(L *State) {
 
 // cFunc wraps a C function pointer as the GoFunc the VM calls: the VM
 // sees an ordinary closure, and the closure crosses into C.
+func cgoEnterState(L *State, p *C.lua_State) (uintptr, *State) {
+	cgoEnter()
+	slot := *(*uintptr)(unsafe.Pointer(p)) & stateCacheMask
+	prev := stateActiveCache[slot].Load()
+	if prev != nil && prev != L {
+		stateSlowDirty.Store(true)
+	}
+	stateActiveCache[slot].Store(L)
+	return slot, prev
+}
+
 func cFunc(f unsafe.Pointer) GoFunc {
 	return func(L *State) int {
 		// Entering C from a synchronous coroutine has to happen on the
 		// coroutine's own goroutine: lua_yieldk parks, and parking on
 		// the resumer's goroutine deadlocks it. Panic before the cgo
 		// call so the resume can migrate and retry this frame there.
-		if L.co != nil && !L.isMain && L.co.sync {
+		if L.co != nil && !L.isMain && L.co.sync && L.inResumeSync {
 			panic(&migrateAbort{})
 		}
 		p := L.statePtr()
-		cgoEnter()
-		slot := *(*uintptr)(unsafe.Pointer(p)) & stateCacheMask
-		prev := stateActiveCache[slot].Load()
-		stateActiveCache[slot].Store(L)
+		slot, prev := cgoEnterState(L, p)
 		defer cgoLeaveFunc(L, slot, prev)
 		return callCFunction(f, p)
 	}
@@ -225,7 +236,9 @@ func cgoLeaveFunc(L *State, slot uintptr, prev *State) {
 	if prev != nil && atomic.LoadPointer(&prev.cstate) == nil {
 		prev = nil
 	}
-	stateActiveCache[slot].Store(prev)
+	if !stateActiveCache[slot].CompareAndSwap(L, prev) {
+		stateSlowDirty.Store(true)
+	}
 	cgoLeave()
 	runtime.KeepAlive(L)
 }
@@ -431,28 +444,39 @@ func lua_tonumber(p *C.lua_State, idx C.int) C.lua_Number { return lua_tonumberx
 func lua_tointeger(p *C.lua_State, idx C.int) C.lua_Integer { return lua_tointegerx(p, idx, nil) }
 
 //export lua_rawlen
-func lua_rawlen(p *C.lua_State, idx C.int) C.lua_Unsigned {
-	return C.lua_Unsigned(stateOf(p).RawLen(idxInt(idx)))
+func lua_rawlen(p *C.lua_State, idx C.int) C.size_t {
+	return C.size_t(stateOf(p).RawLen(idxInt(idx)))
 }
 
 //export lua_touserdata
 func lua_touserdata(p *C.lua_State, idx C.int) unsafe.Pointer {
 	L := stateOf(p)
-	ud := L.ToUserData(idxInt(idx))
-	if p2, ok := ud.(unsafe.Pointer); ok {
-		return p2
+	v := index2value(L, idxInt(idx))
+	switch {
+	case ttislightuserdata(v):
+		return pvalue(v)
+	case ttisfulluserdata(v):
+		u := uvalue(v)
+		if p2, ok := u.val.(unsafe.Pointer); ok {
+			return p2
+		}
+		return udataCBlock(L, u)
+	default:
+		return nil
 	}
-	if ud == nil {
-		return nil /* not a userdata at all: PUC-Lua answers NULL */
-	}
-	/* A userdata made in Go still has an address, and C is entitled to
-	   read through it -- see udataCBlock. */
-	return udataCBlock(L, uvalue(index2value(L, idxInt(idx))))
 }
 
 //export lua_topointer
 func lua_topointer(p *C.lua_State, idx C.int) unsafe.Pointer {
-	return ptrOf(stateOf(p).ToPointer(idxInt(idx)))
+	L := stateOf(p)
+	v := index2value(L, idxInt(idx))
+	switch {
+	case ttislightuserdata(v):
+		return pvalue(v)
+	case ttisfulluserdata(v):
+		return lua_touserdata(p, idx)
+	}
+	return ptrOf(L.ToPointer(idxInt(idx)))
 }
 
 var (
@@ -572,9 +596,8 @@ func lua_pushboolean(p *C.lua_State, b C.int) { stateOf(p).PushBoolean(b != 0) }
 
 //export lua_pushcclosure
 func lua_pushcclosure(p *C.lua_State, f C.lua_CFunction, n C.int) {
-	/* see cdlPushCClosure: a light C function would make every
-	   extension function compare equal */
-	cdlPushCClosure(stateOf(p), cFunc(unsafe.Pointer(f)), int(n))
+	fp := unsafe.Pointer(f)
+	cdlPushCClosurePtr(stateOf(p), cFunc(fp), fp, int(n))
 }
 
 //export lua_pushlightuserdata
@@ -750,16 +773,19 @@ func lua_error(p *C.lua_State) C.int {
 func lua_load(p *C.lua_State, reader C.lua_Reader, data unsafe.Pointer,
 	chunkname, mode *C.char) C.int {
 	L := stateOf(p)
-	name := C.GoString(chunkname)
-	m := ""
+	name := "?"
+	if chunkname != nil {
+		name = C.GoString(chunkname)
+	}
+	m := "bt"
 	if mode != nil {
 		m = C.GoString(mode)
 	}
 	if reader == nil { /* load from a string the caller put behind 'data' */
 		src := C.GoString((*C.char)(data))
-		return C.int(cdlStatus(L.LoadBytesMode([]byte(src), name, m)))
+		return C.int(cdlLoadStatus(L, L.LoadBytesMode([]byte(src), name, m)))
 	}
-	return C.int(cdlStatus(L.LoadStream(nil, func() []byte {
+	return C.int(cdlLoadStatus(L, L.LoadStream(nil, func() []byte {
 		var sz C.size_t
 		cgoEnter()
 		defer cgoLeave()
@@ -868,27 +894,33 @@ func luaL_setfuncs(p *C.lua_State, l *C.luaL_Reg, nup C.int) {
 		return
 	}
 	n := int(nup)
-	var regs []Reg
+	type cReg struct {
+		name string
+		fn   GoFunc
+		cptr unsafe.Pointer
+	}
+	var regs []cReg
 	for i := 0; ; i++ {
 		r := C.cdl_reg_at(l, C.int(i))
 		if r == nil || r.name == nil {
 			break
 		}
 		name := C.GoString(r.name)
-		/* luaL_Reg's second field is called 'func', which Go cannot
-		   spell, so it is read on the C side: cdl_reg_func. */
 		fn := unsafe.Pointer(C.cdl_reg_func(r))
-		regs = append(regs, Reg{Name: name, Func: cFunc(fn)})
+		if fn == nil {
+			L.PushBoolean(false)
+			L.SetField(-(n + 2), name)
+			continue
+		}
+		regs = append(regs, cReg{name: name, fn: cFunc(fn), cptr: fn})
 	}
-	/* SetFuncs would push these as light C functions, which cannot tell
-	   two extension functions apart; see cdlPushCClosure */
 	L.checkStack(n)
 	for _, r := range regs {
 		for i := 0; i < n; i++ { /* copy the upvalues to the top */
 			L.PushValue(-n)
 		}
-		cdlPushCClosure(L, r.Func, n)
-		L.SetField(-(n + 2), r.Name)
+		cdlPushCClosurePtr(L, r.fn, r.cptr, n)
+		L.SetField(-(n + 2), r.name)
 	}
 	L.Pop(n) /* remove the upvalues */
 }
@@ -921,7 +953,11 @@ func luaL_tolstring(p *C.lua_State, idx C.int, l *C.size_t) *C.char {
 	   lauxlib's own luaL_traceback does exactly that. Answering only a
 	   pointer leaves the stack one short of what the caller expects,
 	   and the next absolute index names the wrong value. */
-	if !L.CallMeta(i, "__tostring") {
+	if L.CallMeta(i, "__tostring") {
+		if !L.IsString(-1) {
+			L.Error2("'__tostring' must return a string")
+		}
+	} else {
 		switch L.Type(i) {
 		case LUA_TNUMBER:
 			s := L.ToStringX(i) /* as '%I' or '%f' would print it */
@@ -970,16 +1006,24 @@ func luaL_where(p *C.lua_State, lvl C.int) { stateOf(p).Where2(int(lvl)) }
 
 //export luaL_loadstring
 func luaL_loadstring(p *C.lua_State, s *C.char) C.int {
-	return C.int(cdlStatus(stateOf(p).LoadString(C.GoString(s), C.GoString(s))))
+	L := stateOf(p)
+	str := C.GoString(s)
+	return C.int(cdlLoadStatus(L, L.LoadString(str, str)))
 }
 
 //export luaL_loadbufferx
 func luaL_loadbufferx(p *C.lua_State, buff *C.char, sz C.size_t, name, mode *C.char) C.int {
-	m := ""
+	L := stateOf(p)
+	m := "bt"
 	if mode != nil {
 		m = C.GoString(mode)
 	}
-	return C.int(cdlStatus(stateOf(p).LoadBytesMode([]byte(C.GoStringN(buff, C.int(sz))), C.GoString(name), m)))
+	data := []byte(C.GoStringN(buff, C.int(sz)))
+	cname := string(data)
+	if name != nil {
+		cname = C.GoString(name)
+	}
+	return C.int(cdlLoadStatus(L, L.LoadBytesMode(data, cname, m)))
 }
 
 //export luaL_traceback

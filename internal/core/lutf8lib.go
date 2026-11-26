@@ -161,7 +161,7 @@ func utf8Char(L *State) int {
 		utf8PushChar(L, 1)
 	} else {
 		var b Buffer /* luaL_Buffer b; stack-local like C (not heap NewBuffer) */
-		b.L = L      /* luaL_buffinit(L, &b) — initb wiring is lauxlib's Buffer shape */
+		L.BuffInit(&b)
 		for i := 1; i <= n; i++ {
 			utf8PushChar(L, i)
 			b.AddValue() /* luaL_addvalue */

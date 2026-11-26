@@ -65,6 +65,20 @@ func init() {
 		}
 		return C.GoStringN((*C.char)(unsafe.Pointer(&buf[0])), C.int(n)), true
 	}
+
+	osMktimeC = func(sec, min, hour, mday, mon, year, isdst int) (t int64, osec, omin, ohour, omday, omon, oyear, owday, oyday, oisdst int) {
+		csec := C.int(sec)
+		cmin := C.int(min)
+		chour := C.int(hour)
+		cmday := C.int(mday)
+		cmon := C.int(mon)
+		cyear := C.int(year)
+		cwday := C.int(0)
+		cyday := C.int(0)
+		cisdst := C.int(isdst)
+		res := C.cdl_mktime(&csec, &cmin, &chour, &cmday, &cmon, &cyear, &cwday, &cyday, &cisdst)
+		return int64(res), int(csec), int(cmin), int(chour), int(cmday), int(cmon), int(cyear), int(cwday), int(cyday), int(cisdst)
+	}
 }
 
 // localeCatOf turns the category os.setlocale was given into the LC_* it

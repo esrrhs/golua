@@ -49,6 +49,9 @@ const sizeTimeFmt = 250
 // epoch is Unix seconds; utc selects gmtime vs localtime.
 var osStrftimeC func(epoch int64, utc bool, spec string) (string, bool)
 
+// osMktimeC is libc mktime when the build has cgo on unix; nil otherwise.
+var osMktimeC func(sec, min, hour, mday, mon, year, isdst int) (t int64, osec, omin, ohour, omday, omon, oyear, owday, oyday, oisdst int)
+
 // osStrftimeYearSafe reports whether t's calendar year fits in a C int.
 // glibc's strftime computes tm_year+1900 in int for %Y/%C; at the top of
 // the struct-tm range that overflows (see datefuzz_test.go §6).  The
@@ -555,46 +558,43 @@ func osTime(L *State) int {
 		min := osGetField(L, "min", 0, 0)
 		hour := osGetField(L, "hour", 12, 0)
 		day := osGetField(L, "day", -1, 0)
-		month := osGetField(L, "month", -1, 1) + 1
-		year := osGetField(L, "year", -1, 1900) + 1900
+		mon := osGetField(L, "month", -1, 1)
+		yr := osGetField(L, "year", -1, 1900)
 		isdst := osGetBoolField(L, "isdst") /* -1: work it out, 0: no, 1: yes */
-		t := time.Date(year, time.Month(month), day, hour, min, sec, 0, time.Local)
-		/* mktime reads 'tm_isdst' as an instruction rather than as a
-		   question: 1 means "read the wall clock as daylight-saving time",
-		   0 means "read it as standard time", and -1 (the field absent)
-		   means "work it out".  When the instruction disagrees with the
-		   zone, the absolute time moves by the daylight-saving step while
-		   the wall clock stays where it was -- that is why a winter
-		   'isdst = true' in New York answers with 11 o'clock and not 12,
-		   and why the fields written back into the table say 11 too.  Every
-		   zone in general use steps by an hour, and that is the step taken
-		   here.  A zone with no daylight-saving rule at all has nothing to
-		   disagree about and the field is ignored -- which is why 'isdst =
-		   true' changes nothing in UTC but shifts by an hour in Shanghai,
-		   whose rules still hold the daylight-saving time China kept in the
-		   late 1980s.
-		   That is what macOS's 'mktime' does.  glibc's goes about it the
-		   other way: it looks through the timezone database for a nearby
-		   instant whose 'tm_isdst' is the one it was told and borrows its
-		   offset, and only when it finds none anywhere near does it assume
-		   an hour.  For 1970 in Dublin it borrows an offset from 1972,
-		   which is the offset Dublin kept the whole year round in 1970, so
-		   the instant does not move at all; in UTC, where nothing has a
-		   summer time, it assumes the hour and the instant moves.  The two
-		   libraries answer -7200 and -3600 to one question and 0 and -3600
-		   to the other, and a port can follow only one of them: it follows
-		   the macOS one, and the two questions are asked only where the
-		   two agree (§6.16). */
-		if isdst >= 0 && tHasDSTRules(t) {
-			switch {
-			case isdst > 0 && !tIsDST(t):
-				t = t.Add(-time.Hour)
-			case isdst == 0 && tIsDST(t):
-				t = t.Add(time.Hour)
+		if osMktimeC != nil {
+			var osec, omin, ohour, omday, omon, oyear, owday, oyday, oisdst int
+			tUnix, osec, omin, ohour, omday, omon, oyear, owday, oyday, oisdst =
+				osMktimeC(sec, min, hour, day, mon, yr, isdst)
+			if tUnix != -1 {
+				osSetField(L, "sec", osec)
+				osSetField(L, "min", omin)
+				osSetField(L, "hour", ohour)
+				osSetField(L, "day", omday)
+				osSetField(L, "month", omon+1)
+				yearOut := oyear + 1900
+				if runtime.GOOS != "darwin" {
+					yearOut = int(int32(oyear) + 1900)
+				}
+				osSetField(L, "year", yearOut)
+				osSetField(L, "wday", owday+1)
+				osSetField(L, "yday", oyday+1)
+				osSetBoolField(L, "isdst", oisdst)
 			}
+		} else {
+			month := mon + 1
+			year := yr + 1900
+			t := time.Date(year, time.Month(month), day, hour, min, sec, 0, time.Local)
+			if isdst >= 0 && tHasDSTRules(t) {
+				switch {
+				case isdst > 0 && !tIsDST(t):
+					t = t.Add(-time.Hour)
+				case isdst == 0 && tIsDST(t):
+					t = t.Add(time.Hour)
+				}
+			}
+			osSetAllFields(L, t) /* update fields with normalized values */
+			tUnix = t.Unix()
 		}
-		osSetAllFields(L, t) /* update fields with normalized values */
-		tUnix = t.Unix()
 	}
 	/* C (loslib.c): after either branch —
 	      if (t != (time_t)(l_timet)t || t == (time_t)(-1))
