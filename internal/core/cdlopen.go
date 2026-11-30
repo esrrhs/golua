@@ -267,6 +267,9 @@ func cFunc(f unsafe.Pointer) GoFunc {
 					p.op_len = 0
 					setivalue(&L.stack[L.top], int64(op.i))
 					L.top++
+					if L.cBridge != nil {
+						L.cBridge.slotN = 0
+					}
 					return n
 				case C.CDL_OP_PUSHNUM:
 					p.op_len = 0
@@ -277,16 +280,25 @@ func cFunc(f unsafe.Pointer) GoFunc {
 						v.p = nil
 					}
 					L.top++
+					if L.cBridge != nil {
+						L.cBridge.slotN = 0
+					}
 					return n
 				case C.CDL_OP_PUSHBOOL:
 					p.op_len = 0
 					setbvalue(&L.stack[L.top], op.a != 0)
 					L.top++
+					if L.cBridge != nil {
+						L.cBridge.slotN = 0
+					}
 					return n
 				case C.CDL_OP_PUSHNIL:
 					p.op_len = 0
 					setnilvalue(&L.stack[L.top])
 					L.top++
+					if L.cBridge != nil {
+						L.cBridge.slotN = 0
+					}
 					return n
 				}
 			}

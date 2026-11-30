@@ -282,6 +282,8 @@ func cdlPushCClosurePtr(L *State, f GoFunc, cptr unsafe.Pointer, nup int) {
 // C-side virtual stack & batched write-ops tape sync/flush
 // ---------------------------------------------------------------------
 
+var cdlEmptyKeys [cdlStrCacheSize]*TString
+
 func cdlStrHash(b []byte) uint32 {
 	h := uint32(len(b)) ^ 0x811c9dc5
 	for i := 0; i < len(b); i++ {
@@ -291,15 +293,37 @@ func cdlStrHash(b []byte) uint32 {
 	return h
 }
 
+func cdlStrSlotHolds(cb *cBridgeCache, p *C.lua_State, slot int, ts *TString, h uint32) bool {
+	e := &p.str_cache[slot]
+	if e.valid == 0 || uint32(e.hash) != h || int(e.len) != len(ts.val) {
+		return false
+	}
+	cur := cb.strObjs[slot]
+	return cur == ts || (cur != nil && cur.val == ts.val)
+}
+
 func cdlCacheShortStr(L *State, p *C.lua_State, ts *TString) {
 	if L.cBridge == nil || p == nil || ts == nil || len(ts.val) > LUAI_MAXSHORTLEN {
 		return
 	}
 	b := unsafe.Slice(unsafe.StringData(ts.val), len(ts.val))
 	h := cdlStrHash(b)
-	slot := int(h & (cdlStrCacheSize - 1))
+	primary := int(h & (cdlStrCacheSize - 1))
+	alt := primary ^ 1
+	cb := L.cBridge
+	slot := primary
+	switch {
+	case cdlStrSlotHolds(cb, p, primary, ts, h):
+		slot = primary
+	case cdlStrSlotHolds(cb, p, alt, ts, h):
+		slot = alt
+	case p.str_cache[primary].valid == 0:
+		slot = primary
+	case p.str_cache[alt].valid == 0:
+		slot = alt
+	}
 	cstr := (*C.char)(tsCStr(ts))
-	L.cBridge.strObjs[slot] = ts
+	cb.strObjs[slot] = ts
 	ce := &p.str_cache[slot]
 	ce.cstr = cstr
 	ce.len = C.size_t(len(ts.val))
@@ -384,7 +408,7 @@ func cdlFillSlot(v *Value, cs *C.cdl_Slot) {
 }
 
 func cdlClearSnaps(L *State, p *C.lua_State) {
-	if p != nil {
+	if p != nil && (p.snap_count != 0 || p.iter_depth != 0) {
 		p.snap_count = 0
 		p.iter_depth = 0
 	}
@@ -488,8 +512,73 @@ func cdlSyncOut(L *State, p *C.lua_State) {
 	}
 }
 
+func cdlMTBit(v *Value) uint8 {
+	switch ttypetag(v) {
+	case LUA_VTABLE:
+		if hvalue(v).metatable != nil {
+			return 1
+		}
+	case LUA_VUSERDATA:
+		if uvalue(v).metatable != nil {
+			return 1
+		}
+	}
+	return 0
+}
+
+func cdlStoreStackStamp(cb *cBridgeCache, k int, v *Value) {
+	cb.slotTT[k] = int32(v.tt)
+	cb.slotI[k] = v.i
+	cb.slotP[k] = v.p
+	cb.slotMT[k] = cdlMTBit(v)
+}
+
+func cdlStackStampMatch(cb *cBridgeCache, k int, v *Value) bool {
+	return cb.slotTT[k] == int32(v.tt) && cb.slotI[k] == v.i && cb.slotP[k] == v.p && cb.slotMT[k] == cdlMTBit(v)
+}
+
+func cdlStoreUpStamp(cb *cBridgeCache, k int, v *Value) {
+	cb.upTT[k] = int32(v.tt)
+	cb.upI[k] = v.i
+	cb.upP[k] = v.p
+	cb.upMT[k] = cdlMTBit(v)
+}
+
+func cdlUpStampMatch(cb *cBridgeCache, k int, v *Value) bool {
+	return cb.upTT[k] == int32(v.tt) && cb.upI[k] == v.i && cb.upP[k] == v.p && cb.upMT[k] == cdlMTBit(v)
+}
+
+func cdlWriteSlot(v *Value, cs *C.cdl_Slot) {
+	tt := v.tt
+	if tt == LUA_VNUMINT || tt == LUA_VNUMFLT || tt == LUA_VNIL || tt == LUA_TBOOLEAN {
+		cs.tt = C.uchar(tt)
+		cs.i = C.longlong(v.i)
+		cs.flags = 0
+		return
+	}
+	cdlFillSlot(v, cs)
+}
+
+func cdlGlobalsTable(L *State) *Table {
+	reg := hvalue(&L.g.registry)
+	if reg.sizearray >= LUA_RIDX_GLOBALS {
+		gs := &reg.array[LUA_RIDX_GLOBALS-1]
+		if gs.tt == ctb(LUA_VTABLE) {
+			return hvalue(gs)
+		}
+		return nil
+	}
+	gtSlot := slotVal(luaH_getint(reg, LUA_RIDX_GLOBALS))
+	if ttistable(&gtSlot) {
+		return hvalue(&gtSlot)
+	}
+	return nil
+}
+
 // cdlSyncOutKeepSnaps mirrors L's current C-frame stack, upvalues, and cached
 // globals into C-visible p.slots while preserving valid table snapshots.
+// Slots, upvalues, and globals that still match the last copy are left as they
+// are: C already has them.
 func cdlSyncOutKeepSnaps(L *State, p *C.lua_State) {
 	if p == nil || p.active == 0 {
 		return
@@ -499,26 +588,51 @@ func cdlSyncOutKeepSnaps(L *State, p *C.lua_State) {
 	funcIdx := L.ci.funcIdx
 	base := funcIdx + 1
 	n := L.top - base
+	cb := L.cBridge
 	if n < 0 || n > C.CDL_VSTACK_MAX {
 		p.synced = 0
+		if cb != nil {
+			cb.slotN = 0
+		}
 		return
 	}
 	p.top = C.int(n)
 	if n == 1 {
 		v := &L.stack[base]
 		tt := v.tt
-		if tt == LUA_VNUMINT || tt == LUA_VNUMFLT || tt == LUA_VNIL || tt == LUA_TBOOLEAN {
+		prim := tt == LUA_VNUMINT || tt == LUA_VNUMFLT || tt == LUA_VNIL || tt == LUA_TBOOLEAN
+		same := cb != nil && cb.slotN >= 1 && cb.slotTT[0] == int32(tt) && cb.slotI[0] == v.i && cb.slotP[0] == v.p &&
+			(prim || cb.slotMT[0] == cdlMTBit(v))
+		if !same && prim {
 			p.slots[0].tt = C.uchar(tt)
 			p.slots[0].i = C.longlong(v.i)
 			p.slots[0].flags = 0
-		} else {
+			if cb != nil {
+				cb.slotN = 0
+			}
+		} else if !same {
 			cdlFillSlot(v, &p.slots[0])
+			if cb != nil {
+				cdlStoreStackStamp(cb, 0, v)
+				cb.slotN = 1
+			}
 		}
 	} else if n > 1 {
-		slots := unsafe.Slice(&p.slots[0], n)
 		for k := 0; k < n; k++ {
-			cdlFillSlot(&L.stack[base+k], &slots[k])
+			v := &L.stack[base+k]
+			if cb != nil && k < cb.slotN && cdlStackStampMatch(cb, k, v) {
+				continue
+			}
+			cdlWriteSlot(v, &p.slots[k])
+			if cb != nil {
+				cdlStoreStackStamp(cb, k, v)
+			}
 		}
+		if cb != nil {
+			cb.slotN = n
+		}
+	} else if cb != nil {
+		cb.slotN = 0
 	}
 	fv := &L.stack[funcIdx]
 	if fv.tt == ctb(LUA_VCCL) {
@@ -528,41 +642,69 @@ func cdlSyncOutKeepSnaps(L *State, p *C.lua_State) {
 			nup = C.CDL_UPVAL_MAX
 		}
 		p.nupvals = C.int(nup)
-		for k := 0; k < nup; k++ {
-			cdlFillSlot(&cl.upvalue[k], &p.upvals[k])
+		clPtr := unsafe.Pointer(cl)
+		if cb != nil && cb.syncCl == clPtr && cb.upN == nup {
+			for k := 0; k < nup; k++ {
+				v := &cl.upvalue[k]
+				if cdlUpStampMatch(cb, k, v) {
+					continue
+				}
+				cdlFillSlot(v, &p.upvals[k])
+				cdlStoreUpStamp(cb, k, v)
+			}
+		} else {
+			for k := 0; k < nup; k++ {
+				cdlFillSlot(&cl.upvalue[k], &p.upvals[k])
+				if cb != nil {
+					cdlStoreUpStamp(cb, k, &cl.upvalue[k])
+				}
+			}
+			if cb != nil {
+				cb.syncCl = clPtr
+				cb.upN = nup
+			}
 		}
 	} else {
 		p.nupvals = 0
+		if cb != nil {
+			cb.syncCl = nil
+			cb.upN = 0
+		}
 	}
-	if cb := L.cBridge; cb != nil {
-		reg := hvalue(&L.g.registry)
-		var gt *Table
-		if reg.sizearray >= LUA_RIDX_GLOBALS {
-			gs := &reg.array[LUA_RIDX_GLOBALS-1]
-			if gs.tt == ctb(LUA_VTABLE) {
-				gt = hvalue(gs)
-			}
-		} else {
-			gtSlot := slotVal(luaH_getint(reg, LUA_RIDX_GLOBALS))
-			if ttistable(&gtSlot) {
-				gt = hvalue(&gtSlot)
+	if cb != nil {
+		if cb.glbClean && cb.glbTable != nil && cb.glbTable.metatable == nil {
+			reg := hvalue(&L.g.registry)
+			if reg.sizearray >= LUA_RIDX_GLOBALS {
+				gs := &reg.array[LUA_RIDX_GLOBALS-1]
+				if gs.tt == ctb(LUA_VTABLE) && hvalue(gs) == cb.glbTable {
+					p.globals_nomt = 1
+					p.synced = 1
+					return
+				}
 			}
 		}
+		gt := cdlGlobalsTable(L)
 		if gt != nil && gt.metatable == nil {
 			p.globals_nomt = 1
-			cnt := cb.glbCount
-			for g := 0; g < cnt; g++ {
-				key := cb.glbKeys[g]
-				val := *luaH_getshortstr(gt, key)
-				prev := &cb.glbVals[g]
-				if val.tt != prev.tt || val.i != prev.i || val.p != prev.p {
-					*prev = val
-					cdlFillSlot(&val, &p.glb_cache[g].slot)
+			if !cb.glbClean || cb.glbTable != gt {
+				cnt := cb.glbCount
+				for g := 0; g < cnt; g++ {
+					key := cb.glbKeys[g]
+					val := *luaH_getshortstr(gt, key)
+					prev := &cb.glbVals[g]
+					if val.tt != prev.tt || val.i != prev.i || val.p != prev.p {
+						*prev = val
+						cdlFillSlot(&val, &p.glb_cache[g].slot)
+					}
+					p.glb_cache[g].valid = 1
 				}
-				p.glb_cache[g].valid = 1
+				cb.glbTable = gt
+				cb.glbClean = true
 			}
 		} else {
 			p.globals_nomt = 0
+			cb.glbClean = false
+			cb.glbTable = gt
 			cnt := cb.glbCount
 			for g := 0; g < cnt; g++ {
 				p.glb_cache[g].valid = 0
@@ -650,14 +792,16 @@ func cdlFlushTape(L *State, p *C.lua_State) {
 	}
 	p.op_len = 0
 	p.synced = 0
-	// Interning an arena key updates the live short-string cache. Ops
-	// already on this tape named the slot's previous string, so reads
-	// below use the copy taken before any of those updates. st_mode and
-	// st_ctime share a slot; without the copy the later key is stored
-	// under the earlier name.
-	var keySnap [cdlStrCacheSize]*TString
+	// Arena interning overwrites a short-string cache slot. Ops already
+	// on this tape named the previous string, so the first intern copies
+	// the cache into cBridge.strSnap and later reads use that copy.
+	// st_mode and st_ctime share a slot; without the copy the later key
+	// is stored under the earlier name. The copy lives on the bridge so
+	// a flush does not allocate. Tapes that never intern read strObjs.
+	keys := &cdlEmptyKeys
+	pinned := false
 	if L.cBridge != nil {
-		keySnap = L.cBridge.strObjs
+		keys = &L.cBridge.strObjs
 	}
 	ops := unsafe.Slice(&p.tape[0], nops)
 	for idx := 0; idx < nops; idx++ {
@@ -691,7 +835,7 @@ func cdlFlushTape(L *State, p *C.lua_State) {
 			setpvalue(&L.stack[L.top], op.p)
 			L.top++
 		case C.CDL_OP_PUSHCACHEDSTR:
-			ts := keySnap[int(op.a)&(cdlStrCacheSize-1)]
+			ts := (*keys)[int(op.a)&(cdlStrCacheSize-1)]
 			L.checkStack(1)
 			setsvalue(&L.stack[L.top], ts)
 			L.top++
@@ -724,16 +868,28 @@ func cdlFlushTape(L *State, p *C.lua_State) {
 				op2 := &ops[idx+2]
 				if int(op2.a) == tblAbsIdx {
 					var fv Value
-					if op2.op == C.CDL_OP_SETFIELD_CACHED && cdlDecodePurePush(L, &ops[idx+1], &fv, &keySnap) {
-						ts := keySnap[int(op2.i)&(cdlStrCacheSize-1)]
+					if op2.op == C.CDL_OP_SETFIELD_CACHED && cdlDecodePurePush(L, &ops[idx+1], &fv, keys) {
+						ts := (*keys)[int(op2.i)&(cdlStrCacheSize-1)]
 						luaH_setShortStrNoMT(L, t, ts, &fv)
 						idx += 2
 						continue
 					}
-					if (op2.op == C.CDL_OP_RAWSETI || op2.op == C.CDL_OP_SETI) && cdlDecodePurePush(L, &ops[idx+1], &fv, &keySnap) {
+					if op2.op == C.CDL_OP_SETFIELD_ARENA && cdlDecodePurePush(L, &ops[idx+1], &fv, keys) {
+						if L.cBridge != nil && !pinned {
+							L.cBridge.strSnap = L.cBridge.strObjs
+							keys = &L.cBridge.strSnap
+							pinned = true
+						}
+						ts := cdlInternArenaStr(L, p, int(op2.i), int(op2.len))
+						luaH_setShortStrNoMT(L, t, ts, &fv)
+						idx += 2
+						continue
+					}
+					if (op2.op == C.CDL_OP_RAWSETI || op2.op == C.CDL_OP_SETI) && cdlDecodePurePush(L, &ops[idx+1], &fv, keys) {
 						n := int64(op2.i)
 						if uint64(n)-1 < uint64(t.sizearray) {
 							t.array[n-1] = fv
+							cdlNoteTableWrite(L, t)
 						} else {
 							luaH_setint(L, t, n, &fv)
 						}
@@ -744,8 +900,8 @@ func cdlFlushTape(L *State, p *C.lua_State) {
 				if idx+3 < nops && ops[idx+1].op == C.CDL_OP_PUSHCACHEDSTR &&
 					ops[idx+3].op == C.CDL_OP_RAWSET && int(ops[idx+3].a) == tblAbsIdx {
 					var fv Value
-					if cdlDecodePurePush(L, &ops[idx+2], &fv, &keySnap) {
-						ts := keySnap[int(ops[idx+1].a)&(cdlStrCacheSize-1)]
+					if cdlDecodePurePush(L, &ops[idx+2], &fv, keys) {
+						ts := (*keys)[int(ops[idx+1].a)&(cdlStrCacheSize-1)]
 						luaH_setShortStrNoMT(L, t, ts, &fv)
 						idx += 3
 						continue
@@ -762,16 +918,22 @@ func cdlFlushTape(L *State, p *C.lua_State) {
 			val := &L.stack[L.top-1]
 			if t.metatable == nil && uint64(n)-1 < uint64(t.sizearray) {
 				t.array[n-1] = *val
+				cdlNoteTableWrite(L, t)
 			} else {
 				luaH_setint(L, t, n, val)
 			}
 			L.top--
 		case C.CDL_OP_SETFIELD_CACHED:
-			ts := keySnap[int(op.i)&(cdlStrCacheSize-1)]
+			ts := (*keys)[int(op.i)&(cdlStrCacheSize-1)]
 			t := hvalue(&L.stack[L.ci.funcIdx+int(op.a)])
 			cdlSetFieldNoMT(L, t, ts, &L.stack[L.top-1])
 			L.top--
 		case C.CDL_OP_SETFIELD_ARENA:
+			if L.cBridge != nil && !pinned {
+				L.cBridge.strSnap = L.cBridge.strObjs
+				keys = &L.cBridge.strSnap
+				pinned = true
+			}
 			ts := cdlInternArenaStr(L, p, int(op.i), int(op.len))
 			t := hvalue(&L.stack[L.ci.funcIdx+int(op.a)])
 			cdlSetFieldNoMT(L, t, ts, &L.stack[L.top-1])
@@ -779,11 +941,16 @@ func cdlFlushTape(L *State, p *C.lua_State) {
 		case C.CDL_OP_SETI:
 			L.SetI(int(op.a), int64(op.i))
 		case C.CDL_OP_SETGLOBAL_CACHED:
-			ts := keySnap[int(op.i)&(cdlStrCacheSize-1)]
+			ts := (*keys)[int(op.i)&(cdlStrCacheSize-1)]
 			gt := L.rawGetRegistryGlobals()
 			cdlSetFieldNoMT(L, gt, ts, &L.stack[L.top-1])
 			L.top--
 		case C.CDL_OP_SETGLOBAL_ARENA:
+			if L.cBridge != nil && !pinned {
+				L.cBridge.strSnap = L.cBridge.strObjs
+				keys = &L.cBridge.strSnap
+				pinned = true
+			}
 			ts := cdlInternArenaStr(L, p, int(op.i), int(op.len))
 			gt := L.rawGetRegistryGlobals()
 			cdlSetFieldNoMT(L, gt, ts, &L.stack[L.top-1])
@@ -801,6 +968,9 @@ func cdlFlushTape(L *State, p *C.lua_State) {
 		}
 	}
 	p.str_used = 0
+	if L.cBridge != nil {
+		L.cBridge.slotN = 0
+	}
 }
 
 func cdlInvalidateState(L *State) {

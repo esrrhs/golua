@@ -783,7 +783,7 @@ func luaV_settable(L *State, t *Value, keyIdx, valIdx int) {
 	if ttistable(t) {
 		slot = luaH_get(L, hvalue(t), &L.stack[keyIdx])
 		if !ttisnil(slot) {
-			luaH_setSlotVal(hvalue(t), slot, &L.stack[valIdx]) /* luaC_barrierback omitted (Go GC) */
+			luaH_setSlotVal(L, hvalue(t), slot, &L.stack[valIdx]) /* luaC_barrierback omitted (Go GC) */
 			return
 		}
 	} else {
@@ -802,7 +802,7 @@ func auxsetts(L *State, t *Value, str *TString) {
 	if ttistable(t) {
 		slot = luaH_getstr(L, hvalue(t), str)
 		if !ttisnil(slot) {
-			luaH_setSlotVal(hvalue(t), slot, &L.stack[L.top-1])
+			luaH_setSlotVal(L, hvalue(t), slot, &L.stack[L.top-1])
 			L.top-- /* pop value */
 			return
 		}
@@ -835,7 +835,7 @@ func (L *State) SetI(idx int, n int64) {
 	if ttistable(t) {
 		slot = luaH_getint(hvalue(t), n)
 		if !ttisnil(slot) {
-			luaH_setSlotVal(hvalue(t), slot, &L.stack[L.top-1])
+			luaH_setSlotVal(L, hvalue(t), slot, &L.stack[L.top-1])
 			L.top-- /* pop value */
 			return
 		}

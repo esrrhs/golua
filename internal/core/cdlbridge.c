@@ -339,13 +339,19 @@ static int cdl_arena_put(lua_State *L, const char *s, size_t len) {
   return off;
 }
 
+static inline int cdl_str_cache_hit(cdl_StrCache *e, const char *s, size_t len,
+                                    unsigned int h) {
+  return e->valid && e->hash == h && e->len == len &&
+         (len == 0 || memcmp(e->cstr, s, len) == 0);
+}
+
 static inline int cdl_find_str_cache(lua_State *L, const char *s, size_t len,
                                      unsigned int h) {
-  int slot = (int)(h & (CDL_STRCACHE_SIZE - 1));
-  cdl_StrCache *e = &L->str_cache[slot];
-  if (e->valid && e->hash == h && e->len == len && memcmp(e->cstr, s, len) == 0) {
-    return slot;
-  }
+  int primary = (int)(h & (CDL_STRCACHE_SIZE - 1));
+  int alt;
+  if (cdl_str_cache_hit(&L->str_cache[primary], s, len, h)) return primary;
+  alt = primary ^ 1;
+  if (cdl_str_cache_hit(&L->str_cache[alt], s, len, h)) return alt;
   return -1;
 }
 

@@ -317,6 +317,7 @@ func luaH_newSized(L *State, narr, nrec uint32) *Table {
 
 // luaH_setShortStrNoMT sets t[key] = *val on a table known to have metatable == nil.
 func luaH_setShortStrNoMT(L *State, t *Table, key *TString, val *Value) {
+	cdlNoteTableWrite(L, t)
 	if !isdummy(t) {
 		nodes := t.nodes
 		mp := int(key.hash) & ((1 << t.lsizenode) - 1)
@@ -531,6 +532,7 @@ func rehash(L *State, t *Table, ek *Value) {
 // (ltable.c 5.3.4: TValue *luaH_newkey). Caller writes the value (and TM
 // cache / barrier). No nil-value early return — C always allocates the node.
 func luaH_newkey(L *State, t *Table, key *Value) *Value {
+	cdlNoteTableWrite(L, t)
 	mode := t.syncWeakMode()
 	if ttisnil(key) {
 		luaG_runerror(L, "table index is nil")
@@ -722,6 +724,7 @@ func luaH_get(L *State, t *Table, key *Value) *Value {
 // (ltable.c 5.3.4: TValue *luaH_set). Caller writes the value and handles
 // GC barrier / invalidateTMcache. No luaH_finishset (5.4 purged).
 func luaH_set(L *State, t *Table, key *Value) *Value {
+	cdlNoteTableWrite(L, t)
 	p := luaH_get(L, t, key)
 	if p != &luaO_nilobject {
 		return p
@@ -776,7 +779,8 @@ func luaH_setvalSlow(t *Table, slot, value *Value, mode byte) {
 }
 
 // luaH_setSlotVal writes value into an already-located non-empty slot of t.
-func luaH_setSlotVal(t *Table, slot, value *Value) {
+func luaH_setSlotVal(L *State, t *Table, slot, value *Value) {
+	cdlNoteTableWrite(L, t)
 	if t.metatable == nil && !t.isMT && uint8(value.tt-1) < BIT_WEAK-1 {
 		setobj(slot, value)
 	} else {
@@ -805,6 +809,7 @@ func luaH_setSlotValSlow(t *Table, slot, value *Value) {
 
 // luaH_setint does a raw set with an integer key (ltable.c).
 func luaH_setint(L *State, t *Table, key int64, value *Value) {
+	cdlNoteTableWrite(L, t)
 	mode := t.syncWeakMode()
 	p := luaH_getint(t, key)
 	var cell *Value

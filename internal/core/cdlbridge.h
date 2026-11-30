@@ -229,7 +229,7 @@ static inline void *cdl_dlopen_global(const char *path) { return NULL; }
 /* ---- C-side virtual stack mirror & batched write-ops tape ---- */
 #define CDL_VSTACK_MAX    128
 #define CDL_TAPE_MAX      256
-#define CDL_STRCACHE_SIZE 64
+#define CDL_STRCACHE_SIZE 128
 #define CDL_GLBCACHE_SIZE 8
 #define CDL_UPVAL_MAX     4
 #define CDL_MAXSHORTLEN   40

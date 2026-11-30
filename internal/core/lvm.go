@@ -269,7 +269,7 @@ func luaV_finishset(L *State, t, key, val *Value, slot *Value) {
 		t = &tCopy /* else repeat assignment over 'tm' */
 		slot = vmFastGet(L, t, key)
 		if slot != nil && !isempty(slot) {
-			luaH_setSlotVal(hvalue(t), slot, val)
+			luaH_setSlotVal(L, hvalue(t), slot, val)
 			return
 		}
 	}
@@ -356,7 +356,7 @@ func vmGetSlow(L *State, ci *CallInfo, pc int, t, rc *Value, ra int) {
 func vmSetSlow(L *State, ci *CallInfo, pc int, t, rb, rc *Value) {
 	slot := vmFastGet(L, t, rb)
 	if slot != nil && !isempty(slot) {
-		luaH_setSlotVal(hvalue(t), slot, rc)
+		luaH_setSlotVal(L, hvalue(t), slot, rc)
 		return
 	}
 	savestate(L, ci, pc)
@@ -652,6 +652,7 @@ func luaV_execute(L *State, ci *CallInfo) {
 							if nd.keytt == shrstrKeytt && (nd.kp == rb.p || luaS_eqshrstr((*TString)(nd.kp), key)) {
 								if !isempty(&nd.val) {
 									nd.val = *rc
+									cdlNoteTableWrite(L, t)
 									continue loop
 								}
 								break
@@ -682,6 +683,7 @@ func luaV_execute(L *State, ci *CallInfo) {
 									t.modeCached = false
 								}
 								*slot = *rc
+								cdlNoteTableWrite(L, t)
 								continue
 							}
 						} else if rb.tt == shrstrKeytt && !isdummy(t) {
@@ -695,6 +697,7 @@ func luaV_execute(L *State, ci *CallInfo) {
 								nd.val = *rc
 								t.flags = 0
 								t.modeCached = false
+								cdlNoteTableWrite(L, t)
 								continue
 							}
 							for {
@@ -702,6 +705,7 @@ func luaV_execute(L *State, ci *CallInfo) {
 								if nd.keytt == shrstrKeytt && (nd.kp == rb.p || luaS_eqshrstr((*TString)(nd.kp), key)) {
 									if !isempty(&nd.val) {
 										nd.val = *rc
+										cdlNoteTableWrite(L, t)
 										continue loop
 									}
 									break

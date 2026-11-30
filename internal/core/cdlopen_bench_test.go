@@ -109,7 +109,7 @@ int luaopen_cbench(lua_State *L) {
 }
 `
 
-func buildBenchCExt(b *testing.B, dir, name, src string) {
+func buildBenchCExt(b testing.TB, dir, name, src string) {
 	b.Helper()
 	cc, err := exec.LookPath("cc")
 	if err != nil {
@@ -354,5 +354,38 @@ func BenchmarkCJSONEncodeDecode(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		benchCall(b, L)
+	}
+}
+
+func TestCBenchGlobalCacheFollowsWrites(t *testing.T) {
+	dir := t.TempDir()
+	buildBenchCExt(t, dir, "cbench", cBenchModSrc)
+	L := NewState()
+	defer L.Close()
+	L.OpenLibs()
+	script := "package.cpath = " + quoteLuaString(filepath.Join(dir, "?.so")) + "\n" +
+		"cbench = require('cbench')\n" +
+		"g_scale = 3\n" +
+		"g_out = 0\n" +
+		"local tf = cbench.table_fields\n" +
+		"local t = { x = 10, y = 20, z = 0 }\n" +
+		"tf(t)\n" +
+		"assert(t.z == 31, 'z')\n" +
+		"assert(g_out == 90, 'g_out first')\n" +
+		"g_scale = 4\n" +
+		"tf(t)\n" +
+		"assert(t.z == 31, 'z again')\n" +
+		"assert(g_out == 120, 'g_out after lua write')\n" +
+		"function on_packet(cmd, uid, pkt)\n" +
+		"  g_scale = g_scale + cmd\n" +
+		"  return g_scale\n" +
+		"end\n" +
+		"local sum = cbench.recv_packets(2)\n" +
+		"assert(sum > 0, 'packets')\n" +
+		"assert(g_scale == 2009, 'g_scale after pcall writes')\n" +
+		"tf(t)\n" +
+		"assert(g_out == 30 * 2009, 'g_out sees pcall writes')\n"
+	if err := L.DoString(script); err != nil {
+		t.Fatal(err)
 	}
 }
