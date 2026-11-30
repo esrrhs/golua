@@ -529,23 +529,23 @@ func cdlMTBit(v *Value) uint8 {
 func cdlStoreStackStamp(cb *cBridgeCache, k int, v *Value) {
 	cb.slotTT[k] = int32(v.tt)
 	cb.slotI[k] = v.i
-	cb.slotP[k] = v.p
+	cb.slotP[k] = uintptr(v.p)
 	cb.slotMT[k] = cdlMTBit(v)
 }
 
 func cdlStackStampMatch(cb *cBridgeCache, k int, v *Value) bool {
-	return cb.slotTT[k] == int32(v.tt) && cb.slotI[k] == v.i && cb.slotP[k] == v.p && cb.slotMT[k] == cdlMTBit(v)
+	return cb.slotTT[k] == int32(v.tt) && cb.slotI[k] == v.i && cb.slotP[k] == uintptr(v.p) && cb.slotMT[k] == cdlMTBit(v)
 }
 
 func cdlStoreUpStamp(cb *cBridgeCache, k int, v *Value) {
 	cb.upTT[k] = int32(v.tt)
 	cb.upI[k] = v.i
-	cb.upP[k] = v.p
+	cb.upP[k] = uintptr(v.p)
 	cb.upMT[k] = cdlMTBit(v)
 }
 
 func cdlUpStampMatch(cb *cBridgeCache, k int, v *Value) bool {
-	return cb.upTT[k] == int32(v.tt) && cb.upI[k] == v.i && cb.upP[k] == v.p && cb.upMT[k] == cdlMTBit(v)
+	return cb.upTT[k] == int32(v.tt) && cb.upI[k] == v.i && cb.upP[k] == uintptr(v.p) && cb.upMT[k] == cdlMTBit(v)
 }
 
 func cdlWriteSlot(v *Value, cs *C.cdl_Slot) {
@@ -601,7 +601,7 @@ func cdlSyncOutKeepSnaps(L *State, p *C.lua_State) {
 		v := &L.stack[base]
 		tt := v.tt
 		prim := tt == LUA_VNUMINT || tt == LUA_VNUMFLT || tt == LUA_VNIL || tt == LUA_TBOOLEAN
-		same := cb != nil && cb.slotN >= 1 && cb.slotTT[0] == int32(tt) && cb.slotI[0] == v.i && cb.slotP[0] == v.p &&
+		same := cb != nil && cb.slotN >= 1 && cb.slotTT[0] == int32(tt) && cb.slotI[0] == v.i && cb.slotP[0] == uintptr(v.p) &&
 			(prim || cb.slotMT[0] == cdlMTBit(v))
 		if !same && prim {
 			p.slots[0].tt = C.uchar(tt)

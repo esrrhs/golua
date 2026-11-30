@@ -42,13 +42,13 @@ type cBridgeCache struct {
 	// slot when the live value still matches, so C still holds it.
 	slotTT [cdlVStackMax]int32
 	slotI  [cdlVStackMax]int64
-	slotP  [cdlVStackMax]unsafe.Pointer
+	slotP  [cdlVStackMax]uintptr
 	slotMT [cdlVStackMax]uint8
 	slotN  int
 
 	upTT   [cdlUpvalMax]int32
 	upI    [cdlUpvalMax]int64
-	upP    [cdlUpvalMax]unsafe.Pointer
+	upP    [cdlUpvalMax]uintptr
 	upMT   [cdlUpvalMax]uint8
 	upN    int
 	syncCl unsafe.Pointer
