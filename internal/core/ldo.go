@@ -412,6 +412,12 @@ func precallC(L *State, funcIdx, nresults int, f GoFunc) int {
 		if L.fastYield {
 			return 1
 		}
+		/* debug.sethook can install hooks mid-call. poscall then fires the
+		   return hook and restores L.oldpc; skipping it poisons later line traces. */
+		if L.hookmask != 0 {
+			luaD_poscall(L, ci, L.top-n, n)
+			return 1
+		}
 		res := ci.funcIdx
 		L.ci = ci.prev
 		moveresults(L, L.top-n, res, n, nresults)

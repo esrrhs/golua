@@ -137,6 +137,19 @@ func (L *State) SetTop(idx int) {
 		for i := L.top; i < oldTop; i++ {
 			setnilvalue(&L.stack[i])
 		}
+		/* slotLive pins tables so C uintptr identities stay valid. A
+		   settop/pop must drop pins for discarded slots, or a later
+		   collectgarbage inside a C callback cannot reclaim them. */
+		if cb := L.cBridge; cb != nil && cb.slotN > 0 {
+			n := L.top - L.ci.funcIdx - 1
+			if n < 0 {
+				n = 0
+			}
+			if n < cb.slotN {
+				clear(cb.slotLive[n:cb.slotN])
+				cb.slotN = n
+			}
+		}
 	}
 }
 

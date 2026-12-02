@@ -133,21 +133,21 @@ type CallInfo struct {
 
 // globalState is the state shared by all threads (lstate.h).
 type globalState struct {
-	strt       *stringTable
-	registry   Value
-	nilValue   Value
-	seed       uint32
-	mainthread *State
-	tmNames    [TM_N]*TString
-	mt         [LUA_NUMTAGS]*Table /* C: mt[LUA_NUMTAGS]; LUA_NUMTYPES aliases */
-	panic      GoFunc
-	warnf      WarnFunc
-	udWarn     any
-	memErrMsg  *TString
-	gcDebt          int // allocations since the last collector step
-	gcInternFlushN  int // gcStep counter; throttles short-string intern flush
-	closing         bool // 'gcstp & GCSTPCLS': no new '__gc' once the state closes
-	closed     bool // true once closeFinalizers has finished draining
+	strt           *stringTable
+	registry       Value
+	nilValue       Value
+	seed           uint32
+	mainthread     *State
+	tmNames        [TM_N]*TString
+	mt             [LUA_NUMTAGS]*Table /* C: mt[LUA_NUMTAGS]; LUA_NUMTYPES aliases */
+	panic          GoFunc
+	warnf          WarnFunc
+	udWarn         any
+	memErrMsg      *TString
+	gcDebt         int  // allocations since the last collector step
+	gcInternFlushN int  // gcStep counter; throttles short-string intern flush
+	closing        bool // 'gcstp & GCSTPCLS': no new '__gc' once the state closes
+	closed         bool // true once closeFinalizers has finished draining
 
 	// pendingRun is the queue of finalizers handed over by Go and not
 	// run yet -- see runFinalizers, which a nested lua_close has to be

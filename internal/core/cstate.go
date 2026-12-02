@@ -21,7 +21,7 @@ const (
 	cdlUpvalMax     = 4   // CDL_UPVAL_MAX
 	cdlGlbCacheSize = 8
 	cdlSnapSlots    = 4
-	cdlSnapEntries  = 64 // CDL_SNAP_ENTRIES
+	cdlSnapEntries  = 64  // CDL_SNAP_ENTRIES
 	cdlIterMax      = 16  // CDL_ITER_MAX
 	cdlIterChunk    = 64  // CDL_ITER_CHUNK
 	cdlSubTables    = 64  // CDL_SUB_TABLES
@@ -66,11 +66,11 @@ type cBridgeCache struct {
 	slotLive [cdlVStackMax]*Table
 	upLive   [cdlUpvalMax]*Table
 
-	upTT   [cdlUpvalMax]int32
-	upI    [cdlUpvalMax]int64
-	upP    [cdlUpvalMax]uintptr
-	upMT   [cdlUpvalMax]uint8
-	upN    int
+	upTT       [cdlUpvalMax]int32
+	upI        [cdlUpvalMax]int64
+	upP        [cdlUpvalMax]uintptr
+	upMT       [cdlUpvalMax]uint8
+	upN        int
 	syncCl     unsafe.Pointer
 	syncClLive *CClosure
 }

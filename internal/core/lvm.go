@@ -546,6 +546,7 @@ func init() {
 // vmTForCall executes OP_TFORCALL (opt162), short-circuiting the standard
 // pairs (baseNext) and ipairs (baseIPairsAux) iterators directly without
 // luaD_call/precallC/prepCallInfo/SetTop/index2value/moveresults overhead.
+//
 //go:noinline
 func vmTForCall(L *State, ra, cb, nres int) {
 	if L.hookmask == 0 {

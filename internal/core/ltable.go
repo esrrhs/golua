@@ -910,7 +910,6 @@ func luaH_getint(t *Table, key int64) *Value {
 // does not recompute the collectable tag on every node probe.
 const shrstrKeytt = uint8(LUA_VSHRSTR) | BIT_ISCOLLECTABLE
 
-
 // luaH_getshortstr searches a short-string key (ltable.c).
 //
 // Interned shorts compare by pointer identity (C eqshrstr). After a Go
