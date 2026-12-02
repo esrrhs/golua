@@ -885,9 +885,7 @@ func luaH_setvalSlow(t *Table, slot, value *Value, mode byte) {
 // luaH_setSlotVal writes value into an already-located non-empty slot of t.
 func luaH_setSlotVal(L *State, t *Table, slot, value *Value) {
 	cdlNoteTableWrite(L, t)
-	mt := t.metatable
-	if !t.isMT && uint8(value.tt-1) < BIT_WEAK-1 &&
-		(mt == nil || (t.weakMode == 0 && mt.modeCached && mt.cachedMode == 0)) {
+	if t.metatable == nil && !t.isMT && uint8(value.tt-1) < BIT_WEAK-1 {
 		setobj(slot, value)
 	} else {
 		luaH_setSlotValSlow(t, slot, value)
