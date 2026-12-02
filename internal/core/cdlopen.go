@@ -242,7 +242,7 @@ func cdlLeaveCFunc(L *State, p *C.lua_State, slot uintptr, prev *State, wasActiv
 		p.sub_cnt = 0
 		p.sub_used = 0
 		if p.sub_pool != nil {
-			C.memset(unsafe.Pointer(&p.sub_pool.hdrs[0]), 0, C.size_t(unsafe.Sizeof(p.sub_pool.hdrs)))
+			clear(p.sub_pool.hdrs[:])
 		}
 	}
 	if L.cBridge != nil {

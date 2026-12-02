@@ -420,7 +420,7 @@ func cdlClearSnaps(L *State, p *C.lua_State) {
 		p.sub_used = 0
 		p.no_mut = 0
 		if p.sub_pool != nil {
-			C.memset(unsafe.Pointer(&p.sub_pool.hdrs[0]), 0, C.size_t(unsafe.Sizeof(p.sub_pool.hdrs)))
+			clear(p.sub_pool.hdrs[:])
 		}
 	}
 	if L.cBridge != nil {
@@ -683,7 +683,7 @@ func cdlNextFillChunk(L *State, p *C.lua_State, absIdx, keyAbs int, t *Table) (o
 			p.sub_cnt = 0
 			p.sub_used = 0
 			if p.sub_pool != nil {
-				C.memset(unsafe.Pointer(&p.sub_pool.hdrs[0]), 0, C.size_t(unsafe.Sizeof(p.sub_pool.hdrs)))
+				clear(p.sub_pool.hdrs[:])
 			}
 			if cb.iterBuf.subUsed > 0 {
 				clear(cb.iterBuf.subKeys[:cb.iterBuf.subUsed])
