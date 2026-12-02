@@ -441,6 +441,10 @@ static int cdl_can_pop_op(unsigned char op) {
     case CDL_OP_GETGLOBAL_HIT:
     case CDL_OP_PUSHSNAPKEY:
     case CDL_OP_PUSHSNAPVAL:
+    case CDL_OP_PUSHITERKEY:
+    case CDL_OP_PUSHITERVAL:
+    case CDL_OP_PUSHSUBKEY:
+    case CDL_OP_PUSHSUBVAL:
       return 1;
     default:
       return 0;
@@ -450,6 +454,20 @@ static int cdl_can_pop_op(unsigned char op) {
 static inline void cdl_invalidate_snaps(lua_State *L) {
   L->snap_count = 0;
   L->iter_depth = 0;
+  L->sub_cnt = 0;
+  L->no_mut = 0;
+}
+
+static inline cdl_SubHdr *cdl_find_sub(cdl_SubPool *sp, long long tbl_id) {
+  unsigned long long u = (unsigned long long)tbl_id;
+  int h = (int)((u >> 4) ^ (u >> 10)) & (CDL_SUB_TABLES - 1);
+  int i;
+  for (i = 0; i < 4; i++) {
+    cdl_SubHdr *hdr = &sp->hdrs[(h + i) & (CDL_SUB_TABLES - 1)];
+    if (hdr->tbl_id == tbl_id) return hdr;
+    if (hdr->tbl_id == 0) return NULL;
+  }
+  return NULL;
 }
 
 static inline int cdl_find_snap(lua_State *L, long long tbl_id) {
@@ -490,7 +508,7 @@ void lua_settop(lua_State *L, int idx) {
           cdl_emit(L, CDL_OP_SETTOP, new_top, 0, 0, NULL);
         }
         while (L->iter_depth > 0 &&
-               L->top <= L->iter_stack[L->iter_depth - 1].tbl_abs) {
+               L->top < L->iter_stack[L->iter_depth - 1].key_abs) {
           L->iter_depth--;
         }
         return;
@@ -1091,7 +1109,9 @@ void lua_setglobal(lua_State *L, const char *name) {
 }
 
 int lua_getfield(lua_State *L, int idx, const char *k) {
-  if (k != NULL && cdl_ensure_sync(L) && L->snap_count > 0 &&
+  /* Require snaps before syncing: without a snapshot the slow path does
+     its own sync after the real work, so a pre-sync here is pure waste. */
+  if (k != NULL && L->snap_count > 0 && cdl_ensure_sync(L) &&
       L->top < CDL_VSTACK_MAX && cdl_emit_room(L)) {
     int kind = 0;
     cdl_Slot *ts = cdl_slot_at(L, idx, &kind);
@@ -1120,7 +1140,7 @@ int lua_getfield(lua_State *L, int idx, const char *k) {
 }
 
 int lua_rawgeti(lua_State *L, int idx, lua_Integer n) {
-  if (cdl_ensure_sync(L) && L->snap_count > 0 &&
+  if (L->snap_count > 0 && cdl_ensure_sync(L) &&
       L->top < CDL_VSTACK_MAX && cdl_emit_room(L)) {
     int kind = 0;
     cdl_Slot *ts = cdl_slot_at(L, idx, &kind);
@@ -1154,66 +1174,160 @@ int lua_rawgeti(lua_State *L, int idx, lua_Integer n) {
   return cdl_rawgeti_slow(L, idx, n);
 }
 
+static inline int cdl_key_slot_eq(const cdl_Slot *ks, const cdl_Slot *prev_k) {
+  unsigned char tt = prev_k->tt;
+  if (ks->tt != tt) return 0;
+  if (tt == CDL_VNUMINT || tt == CDL_VNUMFLT || tt == CDL_TBOOLEAN ||
+      tt == CDL_VTABLE_CTB) {
+    return ks->i == prev_k->i;
+  }
+  if (prev_k->flags & CDL_SLOT_HAS_PTR) {
+    return (ks->flags & CDL_SLOT_HAS_PTR) && ks->ptr == prev_k->ptr &&
+           ks->slen == prev_k->slen;
+  }
+  return 0;
+}
+
 int lua_next(lua_State *L, int idx) {
-  if (cdl_ensure_sync(L) && L->top >= 1 && L->snap_count > 0) {
+  if ((L->iter_depth > 0 || L->snap_count > 0 || L->sub_cnt > 0 ||
+       (L->synced && L->no_mut)) &&
+      cdl_ensure_sync(L) && L->top >= 2) {
     int abs = cdl_stack_abs(L, idx);
-    if (abs >= 1 && L->top == abs + 1) {
+    if (abs >= 1 && L->top > abs) {
+      int key_abs = L->top;
       cdl_Slot *ts = &L->slots[abs - 1];
       if (ts->tt == CDL_VTABLE_CTB && ts->i != 0) {
-        int s = cdl_find_snap(L, ts->i);
-        if (s >= 0) {
-          cdl_TblSnap *sn = &L->snaps[s];
-          cdl_Slot *ks = &L->slots[abs];
-          if (ks->tt == CDL_TNIL) {
+        cdl_Slot *ks = &L->slots[key_abs - 1];
+        if (ks->tt != CDL_TNIL && L->iter_depth > 0) {
+          int d = L->iter_depth - 1;
+          cdl_IterFrame *fr = &L->iter_stack[d];
+          if (fr->tbl_abs == abs && fr->key_abs == key_abs && fr->tbl_id == ts->i &&
+              fr->next_pos >= 1 && fr->next_pos <= fr->count) {
+            cdl_Slot *keys;
+            cdl_Slot *vals;
+            unsigned char op_k, op_v;
+            int src_idx;
+            int pos_base = 0;
+            if (fr->snap_idx >= 0) {
+              cdl_TblSnap *sn = &L->snaps[fr->snap_idx];
+              keys = sn->keys;
+              vals = sn->vals;
+              op_k = CDL_OP_PUSHSNAPKEY;
+              op_v = CDL_OP_PUSHSNAPVAL;
+              src_idx = fr->snap_idx;
+            } else if (fr->snap_idx == -2 && L->sub_pool != NULL) {
+              keys = &L->sub_pool->keys[fr->sub_off];
+              vals = &L->sub_pool->vals[fr->sub_off];
+              op_k = CDL_OP_PUSHSUBKEY;
+              op_v = CDL_OP_PUSHSUBVAL;
+              src_idx = 0;
+              pos_base = fr->sub_off;
+            } else if (fr->snap_idx == -1 && L->iter_chunks != NULL) {
+              cdl_IterChunk *ch = &L->iter_chunks[d];
+              keys = ch->keys;
+              vals = ch->vals;
+              op_k = CDL_OP_PUSHITERKEY;
+              op_v = CDL_OP_PUSHITERVAL;
+              src_idx = d;
+            } else {
+              return cdl_next_slow(L, idx);
+            }
+            if (cdl_key_slot_eq(ks, &keys[fr->next_pos - 1])) {
+              if (fr->next_pos == fr->count) {
+                if (fr->eof && L->op_len + 1 <= CDL_TAPE_MAX) {
+                  L->iter_depth--;
+                  cdl_pop1_keep_iter(L);
+                  return 0;
+                }
+              } else if (L->op_len + 3 <= CDL_TAPE_MAX &&
+                         L->top + 1 <= CDL_VSTACK_MAX) {
+                int pos = fr->next_pos++;
+                cdl_pop1_keep_iter(L);
+                L->slots[L->top++] = keys[pos];
+                cdl_emit(L, op_k, src_idx, pos_base + pos, 0, NULL);
+                L->slots[L->top++] = vals[pos];
+                cdl_emit(L, op_v, src_idx, pos_base + pos, 0, NULL);
+                return 1;
+              }
+            }
+          }
+        } else if (ks->tt == CDL_TNIL) {
+          if (L->no_mut && (ts->flags & CDL_SLOT_EMPTY_TBL) &&
+              L->op_len + 1 <= CDL_TAPE_MAX) {
             while (L->iter_depth > 0 &&
-                   L->iter_stack[L->iter_depth - 1].tbl_abs >= abs) {
+                   L->iter_stack[L->iter_depth - 1].key_abs >= key_abs) {
               L->iter_depth--;
             }
-            if (sn->count == 0) {
-              if (L->op_len + 1 <= CDL_TAPE_MAX) {
-                cdl_pop1_keep_iter(L);
-                return 0;
+            cdl_pop1_keep_iter(L);
+            return 0;
+          }
+          if (L->sub_cnt > 0 && L->sub_pool != NULL) {
+            cdl_SubHdr *hdr = cdl_find_sub(L->sub_pool, ts->i);
+            if (hdr != NULL) {
+              while (L->iter_depth > 0 &&
+                     L->iter_stack[L->iter_depth - 1].key_abs >= key_abs) {
+                L->iter_depth--;
               }
-            } else if (L->iter_depth < CDL_ITER_MAX &&
-                       L->op_len + 3 <= CDL_TAPE_MAX &&
-                       L->top + 1 <= CDL_VSTACK_MAX) {
-              cdl_IterFrame *fr;
-              cdl_pop1_keep_iter(L);
-              L->slots[L->top++] = sn->keys[0];
-              cdl_emit(L, CDL_OP_PUSHSNAPKEY, s, 0, 0, NULL);
-              L->slots[L->top++] = sn->vals[0];
-              cdl_emit(L, CDL_OP_PUSHSNAPVAL, s, 0, 0, NULL);
-              fr = &L->iter_stack[L->iter_depth++];
-              fr->tbl_id = ts->i;
-              fr->tbl_abs = abs;
-              fr->snap_idx = s;
-              fr->next_pos = 1;
-              return 1;
-            }
-          } else if (L->iter_depth > 0) {
-            cdl_IterFrame *fr = &L->iter_stack[L->iter_depth - 1];
-            if (fr->tbl_abs == abs && fr->tbl_id == ts->i &&
-                fr->snap_idx == s && fr->next_pos >= 1 &&
-                fr->next_pos <= sn->count) {
-              cdl_Slot *prev_k = &sn->keys[fr->next_pos - 1];
-              if (ks->tt == prev_k->tt && ks->i == prev_k->i &&
-                  ks->ptr == prev_k->ptr) {
-                if (fr->next_pos == sn->count) {
-                  if (L->op_len + 1 <= CDL_TAPE_MAX) {
-                    L->iter_depth--;
-                    cdl_pop1_keep_iter(L);
-                    return 0;
-                  }
-                } else if (L->op_len + 3 <= CDL_TAPE_MAX &&
-                           L->top + 1 <= CDL_VSTACK_MAX) {
-                  int pos = fr->next_pos++;
+              if (hdr->count == 0) {
+                if (L->op_len + 1 <= CDL_TAPE_MAX) {
                   cdl_pop1_keep_iter(L);
-                  L->slots[L->top++] = sn->keys[pos];
-                  cdl_emit(L, CDL_OP_PUSHSNAPKEY, s, pos, 0, NULL);
-                  L->slots[L->top++] = sn->vals[pos];
-                  cdl_emit(L, CDL_OP_PUSHSNAPVAL, s, pos, 0, NULL);
-                  return 1;
+                  return 0;
                 }
+              } else if (L->iter_depth < CDL_ITER_MAX &&
+                         L->op_len + 3 <= CDL_TAPE_MAX &&
+                         L->top + 1 <= CDL_VSTACK_MAX) {
+                int off = hdr->off;
+                cdl_IterFrame *fr;
+                cdl_pop1_keep_iter(L);
+                L->slots[L->top++] = L->sub_pool->keys[off];
+                cdl_emit(L, CDL_OP_PUSHSUBKEY, 0, off, 0, NULL);
+                L->slots[L->top++] = L->sub_pool->vals[off];
+                cdl_emit(L, CDL_OP_PUSHSUBVAL, 0, off, 0, NULL);
+                fr = &L->iter_stack[L->iter_depth++];
+                fr->tbl_id = ts->i;
+                fr->tbl_abs = abs;
+                fr->key_abs = key_abs;
+                fr->snap_idx = -2;
+                fr->sub_off = off;
+                fr->count = hdr->count;
+                fr->next_pos = 1;
+                fr->eof = 1;
+                return 1;
+              }
+            }
+          }
+          if (L->snap_count > 0) {
+            int s = cdl_find_snap(L, ts->i);
+            if (s >= 0) {
+              cdl_TblSnap *sn = &L->snaps[s];
+              while (L->iter_depth > 0 &&
+                     L->iter_stack[L->iter_depth - 1].key_abs >= key_abs) {
+                L->iter_depth--;
+              }
+              if (sn->count == 0) {
+                if (L->op_len + 1 <= CDL_TAPE_MAX) {
+                  cdl_pop1_keep_iter(L);
+                  return 0;
+                }
+              } else if (L->iter_depth < CDL_ITER_MAX &&
+                         L->op_len + 3 <= CDL_TAPE_MAX &&
+                         L->top + 1 <= CDL_VSTACK_MAX) {
+                cdl_IterFrame *fr;
+                cdl_pop1_keep_iter(L);
+                L->slots[L->top++] = sn->keys[0];
+                cdl_emit(L, CDL_OP_PUSHSNAPKEY, s, 0, 0, NULL);
+                L->slots[L->top++] = sn->vals[0];
+                cdl_emit(L, CDL_OP_PUSHSNAPVAL, s, 0, 0, NULL);
+                fr = &L->iter_stack[L->iter_depth++];
+                fr->tbl_id = ts->i;
+                fr->tbl_abs = abs;
+                fr->key_abs = key_abs;
+                fr->snap_idx = s;
+                fr->sub_off = 0;
+                fr->count = sn->count;
+                fr->next_pos = 1;
+                fr->eof = 1;
+                return 1;
               }
             }
           }

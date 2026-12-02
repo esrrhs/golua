@@ -401,20 +401,389 @@ func cdlFillSlot(v *Value, cs *C.cdl_Slot) {
 	case LUA_VTABLE:
 		t := hvalue(v)
 		cs.i = C.longlong(uintptr(unsafe.Pointer(t)))
+		var fl C.uchar
 		if t.metatable == nil {
-			cs.flags = C.CDL_SLOT_NO_MT
+			fl = C.CDL_SLOT_NO_MT
 		}
+		if t.sizearray == 0 && isdummy(t) {
+			fl |= C.CDL_SLOT_EMPTY_TBL
+		}
+		cs.flags = fl
 	}
 }
 
 func cdlClearSnaps(L *State, p *C.lua_State) {
-	if p != nil && (p.snap_count != 0 || p.iter_depth != 0) {
+	if p != nil && (p.snap_count != 0 || p.iter_depth != 0 || p.sub_cnt != 0 || p.sub_used != 0 || p.no_mut != 0) {
 		p.snap_count = 0
 		p.iter_depth = 0
+		p.sub_cnt = 0
+		p.sub_used = 0
+		p.no_mut = 0
+		if p.sub_pool != nil {
+			C.memset(unsafe.Pointer(&p.sub_pool.hdrs[0]), 0, C.size_t(unsafe.Sizeof(p.sub_pool.hdrs)))
+		}
 	}
-	if L.cBridge != nil && L.cBridge.snapCount > 0 {
-		L.cBridge.clearSnaps()
+	if L.cBridge != nil {
+		if L.cBridge.snapCount > 0 {
+			L.cBridge.clearSnaps()
+		}
+		if L.cBridge.iterBuf != nil && (L.cBridge.iterBuf.used > 0 || L.cBridge.iterBuf.subUsed > 0) {
+			L.cBridge.clearIterBuf()
+		}
 	}
+}
+
+// cdlTapePureStackMin returns the lowest 0-based virtual stack slot modified by
+// queued tape ops if every op is a pure stack manipulation (no table/global/upval
+// mutation, no CREATETABLE/PUSHLNGSTR). Returns -1 otherwise.
+func cdlTapePureStackMin(p *C.lua_State) int {
+	nops := int(p.op_len)
+	if nops == 0 {
+		return int(p.top)
+	}
+	minSlot := int(p.top)
+	curTop := int(p.top)
+	ops := unsafe.Slice(&p.tape[0], nops)
+	for i := 0; i < nops; i++ {
+		op := &ops[i]
+		switch op.op {
+		case C.CDL_OP_SETTOP:
+			nt := int(op.a)
+			if nt < 0 {
+				nt = curTop + nt + 1
+			}
+			if nt < 0 {
+				return -1
+			}
+			if nt < curTop {
+				if nt < minSlot {
+					minSlot = nt
+				}
+			} else if curTop < minSlot {
+				minSlot = curTop
+			}
+			curTop = nt
+		case C.CDL_OP_CHECKSTACK:
+			// no-op on slot values
+		case C.CDL_OP_PUSHNIL, C.CDL_OP_PUSHBOOL, C.CDL_OP_PUSHINT, C.CDL_OP_PUSHNUM,
+			C.CDL_OP_PUSHLIGHTUD, C.CDL_OP_PUSHCACHEDSTR, C.CDL_OP_PUSHVALUE,
+			C.CDL_OP_PUSHSNAPKEY, C.CDL_OP_PUSHSNAPVAL,
+			C.CDL_OP_PUSHITERKEY, C.CDL_OP_PUSHITERVAL,
+			C.CDL_OP_PUSHSUBKEY, C.CDL_OP_PUSHSUBVAL:
+			if curTop < minSlot {
+				minSlot = curTop
+			}
+			curTop++
+		default:
+			return -1
+		}
+	}
+	return minSlot
+}
+
+// cdlSyncOutNextFast is the incremental sync-out for cdl_next_slow when
+// p.synced was 1 and queued tape ops only touched stack slots >= minSlot.
+func cdlSyncOutNextFast(L *State, p *C.lua_State, minSlot int, chunkHit bool, keyAbs int) {
+	p.op_len = 0
+	p.str_used = 0
+	base := L.ci.funcIdx + 1
+	n := L.top - base
+	cb := L.cBridge
+	if n < 0 || n > C.CDL_VSTACK_MAX {
+		p.synced = 0
+		if cb != nil {
+			clear(cb.slotLive[:cb.slotN])
+			cb.slotN = 0
+		}
+		return
+	}
+	p.top = C.int(n)
+	if minSlot < 0 {
+		minSlot = 0
+	}
+	oldN := 0
+	if cb != nil {
+		oldN = cb.slotN
+		if oldN < minSlot {
+			minSlot = oldN
+		}
+	}
+	keySlot := keyAbs - 1
+	var chunkPtr *C.cdl_IterChunk
+	if chunkHit && p.iter_chunks != nil && p.iter_depth > 0 {
+		chunks := unsafe.Slice(p.iter_chunks, cdlIterMax)
+		chunkPtr = &chunks[int(p.iter_depth)-1]
+	}
+	for k := minSlot; k < n; k++ {
+		v := &L.stack[base+k]
+		if chunkPtr != nil && k == keySlot && keySlot+1 < n {
+			p.slots[k] = chunkPtr.keys[0]
+			p.slots[k+1] = chunkPtr.vals[0]
+			if cb != nil {
+				cdlStoreStackStamp(cb, k, v)
+				cdlStoreStackStamp(cb, k+1, &L.stack[base+k+1])
+			}
+			k++
+			continue
+		}
+		if cb != nil && k < oldN && cdlStackStampMatch(cb, k, v) {
+			continue
+		}
+		cdlWriteSlot(v, &p.slots[k])
+		if cb != nil {
+			cdlStoreStackStamp(cb, k, v)
+		}
+	}
+	if cb != nil {
+		if n < oldN {
+			clear(cb.slotLive[n:oldN])
+		}
+		cb.slotN = n
+	}
+	p.synced = 1
+}
+
+// cdlPrefetchSubTable prefetches small non-weak child sub-tables into the flat
+// C-side sub-table pool so nested lua_next calls stay in pure C.
+func cdlPrefetchSubTable(L *State, p *C.lua_State, sub *Table, depth int) {
+	if sub == nil || sub.syncWeakMode() != 0 {
+		return
+	}
+	if int(p.sub_cnt) >= cdlSubTables || int(p.sub_used) >= cdlSubEntries {
+		return
+	}
+	asize := int(sub.sizearray)
+	hsize := allocsizenode(sub)
+	if (asize == 0 && hsize == 0) || asize+hsize > 32 {
+		return
+	}
+	tid := C.longlong(uintptr(unsafe.Pointer(sub)))
+	u := uint64(tid)
+	h := int((u>>4)^(u>>10)) & (cdlSubTables - 1)
+	sp := p.sub_pool
+	hslot := -1
+	for probe := 0; probe < 4; probe++ {
+		idx := (h + probe) & (cdlSubTables - 1)
+		cur := sp.hdrs[idx].tbl_id
+		if cur == tid {
+			return // already prefetched
+		}
+		if cur == 0 {
+			hslot = idx
+			break
+		}
+	}
+	if hslot < 0 {
+		return
+	}
+	ib := L.cBridge.iterBuf
+	off := int(p.sub_used)
+	n := 0
+	for i := 0; i < asize; i++ {
+		v := &sub.array[i]
+		if !ttisnil(v) {
+			if off+n >= cdlSubEntries {
+				if n > 0 {
+					clear(ib.subKeys[off : off+n])
+					clear(ib.subVals[off : off+n])
+				}
+				return
+			}
+			var kv Value
+			setivalue(&kv, int64(i)+1)
+			ib.subKeys[off+n] = kv
+			ib.subVals[off+n] = *v
+			sp.keys[off+n].tt = C.CDL_VNUMINT
+			sp.keys[off+n].i = C.longlong(i + 1)
+			sp.keys[off+n].flags = 0
+			cdlFillSlot(v, &sp.vals[off+n])
+			n++
+		}
+	}
+	for j := 0; j < hsize; j++ {
+		nd := &sub.nodes[j]
+		if !ttisnil(&nd.val) {
+			var nk Value
+			getnodekey(&nk, nd)
+			if ttisnil(&nk) || ttisdeadkey(&nk) {
+				continue
+			}
+			if off+n >= cdlSubEntries {
+				if n > 0 {
+					clear(ib.subKeys[off : off+n])
+					clear(ib.subVals[off : off+n])
+				}
+				return
+			}
+			ib.subKeys[off+n] = nk
+			ib.subVals[off+n] = nd.val
+			cdlFillSlot(&nk, &sp.keys[off+n])
+			cdlFillSlot(&nd.val, &sp.vals[off+n])
+			n++
+		}
+	}
+	sp.hdrs[hslot].tbl_id = tid
+	sp.hdrs[hslot].off = C.int(off)
+	sp.hdrs[hslot].count = C.int(n)
+	p.sub_cnt++
+	p.sub_used = C.int(off + n)
+	ib.subUsed = off + n
+	if depth > 1 && int(p.sub_cnt) < cdlSubTables && int(p.sub_used) < cdlSubEntries {
+		for k := off; k < off+n; k++ {
+			if ib.subVals[k].tt == ctb(LUA_VTABLE) {
+				child := hvalue(&ib.subVals[k])
+				if child != sub {
+					cdlPrefetchSubTable(L, p, child, depth-1)
+				}
+			}
+		}
+	}
+}
+
+// cdlNextFillChunk streams up to cdlIterChunk entries of non-weak table t
+// into a dedicated LIFO C-side iterator chunk so lua_next runs in pure C across
+// arbitrary table counts, sizes, and nesting depths up to CDL_ITER_MAX.
+func cdlNextFillChunk(L *State, p *C.lua_State, absIdx, keyAbs int, t *Table) (ok bool, handled bool) {
+	cb := L.cBridge
+	if cb == nil || p == nil || p.active == 0 || t == nil || t.syncWeakMode() != 0 {
+		return false, false
+	}
+	i := findIndex(L, t, &L.stack[L.top-1])
+	for p.iter_depth > 0 && int(p.iter_stack[p.iter_depth-1].key_abs) >= keyAbs {
+		p.iter_depth--
+	}
+	if p.iter_depth >= C.CDL_ITER_MAX {
+		return false, false
+	}
+	if cb.iterBuf == nil {
+		cb.iterBuf = &cdlIterGoBuf{}
+	}
+	if p.iter_chunks == nil {
+		mem := C.calloc(C.CDL_ITER_MAX, C.sizeof_cdl_IterChunk)
+		if mem == nil {
+			return false, false
+		}
+		p.iter_chunks = (*C.cdl_IterChunk)(mem)
+	}
+	if p.sub_pool == nil {
+		if sp := C.calloc(1, C.sizeof_cdl_SubPool); sp != nil {
+			p.sub_pool = (*C.cdl_SubPool)(sp)
+		}
+	}
+	// Reset sub_pool when no active iter frame references it (tape is already empty).
+	if p.sub_cnt > 0 || p.sub_used > 0 || cb.iterBuf.subUsed > 0 {
+		subActive := false
+		for k := 0; k < int(p.iter_depth); k++ {
+			if p.iter_stack[k].snap_idx == -2 {
+				subActive = true
+				break
+			}
+		}
+		if !subActive {
+			p.sub_cnt = 0
+			p.sub_used = 0
+			if p.sub_pool != nil {
+				C.memset(unsafe.Pointer(&p.sub_pool.hdrs[0]), 0, C.size_t(unsafe.Sizeof(p.sub_pool.hdrs)))
+			}
+			if cb.iterBuf.subUsed > 0 {
+				clear(cb.iterBuf.subKeys[:cb.iterBuf.subUsed])
+				clear(cb.iterBuf.subVals[:cb.iterBuf.subUsed])
+				cb.iterBuf.subUsed = 0
+			}
+		}
+	}
+	d := int(p.iter_depth)
+	chunks := unsafe.Slice(p.iter_chunks, cdlIterMax)
+	ch := &chunks[d]
+	goKeys := &cb.iterBuf.keys[d]
+	goVals := &cb.iterBuf.vals[d]
+
+	cnt := 0
+	eof := C.int(1)
+	asize := t.sizearray
+	for ; i < asize; i++ {
+		v := &t.array[i]
+		if !ttisnil(v) {
+			if cnt >= cdlIterChunk {
+				eof = 0
+				break
+			}
+			var kv Value
+			setivalue(&kv, int64(i)+1)
+			goKeys[cnt] = kv
+			goVals[cnt] = *v
+			ch.keys[cnt].tt = C.CDL_VNUMINT
+			ch.keys[cnt].i = C.longlong(i + 1)
+			ch.keys[cnt].flags = 0
+			cdlFillSlot(v, &ch.vals[cnt])
+			cnt++
+		}
+	}
+	if eof != 0 {
+		j := 0
+		if i > asize {
+			j = int(i - asize)
+		}
+		hsize := allocsizenode(t)
+		for ; j < hsize; j++ {
+			nd := &t.nodes[j]
+			if !ttisnil(&nd.val) {
+				var nk Value
+				getnodekey(&nk, nd)
+				if ttisnil(&nk) || ttisdeadkey(&nk) {
+					continue
+				}
+				if cnt >= cdlIterChunk {
+					eof = 0
+					break
+				}
+				goKeys[cnt] = nk
+				goVals[cnt] = nd.val
+				cdlFillSlot(&nk, &ch.keys[cnt])
+				cdlFillSlot(&nd.val, &ch.vals[cnt])
+				cnt++
+			}
+		}
+	}
+	if cnt == 0 {
+		L.top--
+		return false, true
+	}
+	if prev := cb.iterBuf.frameLen[d]; cnt < prev {
+		clear(goKeys[cnt:prev])
+		clear(goVals[cnt:prev])
+	}
+	cb.iterBuf.frameLen[d] = cnt
+	if d+1 > cb.iterBuf.used {
+		cb.iterBuf.used = d + 1
+	}
+	keyIdx := L.top - 1
+	L.checkStack(1)
+	L.stack[keyIdx] = goKeys[0]
+	L.stack[keyIdx+1] = goVals[0]
+	L.top = keyIdx + 2
+	fr := &p.iter_stack[d]
+	fr.tbl_id = C.longlong(uintptr(unsafe.Pointer(t)))
+	fr.tbl_abs = C.int(absIdx)
+	fr.key_abs = C.int(keyAbs)
+	fr.snap_idx = -1
+	fr.sub_off = 0
+	fr.count = C.int(cnt)
+	fr.next_pos = 1
+	fr.eof = eof
+	p.iter_depth = C.int(d + 1)
+
+	if p.sub_pool != nil && int(p.sub_cnt) < cdlSubTables && int(p.sub_used) < cdlSubEntries {
+		for k := 0; k < cnt; k++ {
+			if goVals[k].tt == ctb(LUA_VTABLE) {
+				sub := hvalue(&goVals[k])
+				if sub != t {
+					cdlPrefetchSubTable(L, p, sub, 2)
+				}
+			}
+		}
+	}
+	return true, true
 }
 
 func cdlSnapshotTable(L *State, p *C.lua_State, t *Table) int {
@@ -504,12 +873,32 @@ func cdlSnapshotTable(L *State, p *C.lua_State, t *Table) int {
 func cdlSyncOut(L *State, p *C.lua_State) {
 	cdlClearSnaps(L, p)
 	cdlSyncOutKeepSnaps(L, p)
-	if p != nil && p.synced == 1 && p.top == 1 {
-		v := &L.stack[L.ci.funcIdx+1]
-		if v.tt == ctb(LUA_VTABLE) {
-			cdlSnapshotTable(L, p, hvalue(v))
+	if p != nil && p.synced == 1 {
+		p.no_mut = 1
+		if p.top == 1 {
+			v := &L.stack[L.ci.funcIdx+1]
+			if v.tt == ctb(LUA_VTABLE) {
+				cdlSnapshotTable(L, p, hvalue(v))
+			}
 		}
 	}
+}
+
+func cdlLiveObj(v *Value) *Table {
+	if v.tt == ctb(LUA_VTABLE) {
+		return hvalue(v)
+	}
+	return nil
+}
+
+func cdlClearLivePins(cb *cBridgeCache) {
+	if cb.slotN > 0 {
+		clear(cb.slotLive[:cb.slotN])
+	}
+	if cb.upN > 0 {
+		clear(cb.upLive[:cb.upN])
+	}
+	cb.syncClLive = nil
 }
 
 func cdlMTBit(v *Value) uint8 {
@@ -531,6 +920,7 @@ func cdlStoreStackStamp(cb *cBridgeCache, k int, v *Value) {
 	cb.slotI[k] = v.i
 	cb.slotP[k] = uintptr(v.p)
 	cb.slotMT[k] = cdlMTBit(v)
+	cb.slotLive[k] = cdlLiveObj(v)
 }
 
 func cdlStackStampMatch(cb *cBridgeCache, k int, v *Value) bool {
@@ -542,6 +932,7 @@ func cdlStoreUpStamp(cb *cBridgeCache, k int, v *Value) {
 	cb.upI[k] = v.i
 	cb.upP[k] = uintptr(v.p)
 	cb.upMT[k] = cdlMTBit(v)
+	cb.upLive[k] = cdlLiveObj(v)
 }
 
 func cdlUpStampMatch(cb *cBridgeCache, k int, v *Value) bool {
@@ -557,6 +948,12 @@ func cdlWriteSlot(v *Value, cs *C.cdl_Slot) {
 		return
 	}
 	cdlFillSlot(v, cs)
+}
+
+func cdlNoteTableWrite(L *State, t *Table) {
+	if L != nil && L.cBridge != nil && L.cBridge.glbTable == t {
+		L.cBridge.glbClean = false
+	}
 }
 
 func cdlGlobalsTable(L *State) *Table {
@@ -608,19 +1005,42 @@ func cdlSyncOutKeepSnaps(L *State, p *C.lua_State) {
 			p.slots[0].i = C.longlong(v.i)
 			p.slots[0].flags = 0
 			if cb != nil {
-				cb.slotN = 0
+				// opt97: stamp + slotN=1 so next SyncOut can stamp-match
+				if cb.slotN > 1 {
+					for i := 1; i < cb.slotN; i++ {
+						cb.slotLive[i] = nil
+					}
+				}
+				cb.slotTT[0] = int32(tt)
+				cb.slotI[0] = v.i
+				cb.slotP[0] = uintptr(v.p)
+				cb.slotMT[0] = 0
+				cb.slotLive[0] = nil
+				cb.slotN = 1
 			}
 		} else if !same {
 			cdlFillSlot(v, &p.slots[0])
 			if cb != nil {
+				if cb.slotN > 1 {
+					for i := 1; i < cb.slotN; i++ {
+						cb.slotLive[i] = nil
+					}
+				}
 				cdlStoreStackStamp(cb, 0, v)
 				cb.slotN = 1
 			}
+		} else if cb != nil {
+			cb.slotLive[0] = cdlLiveObj(v)
 		}
 	} else if n > 1 {
+		oldN := 0
+		if cb != nil {
+			oldN = cb.slotN
+		}
 		for k := 0; k < n; k++ {
 			v := &L.stack[base+k]
-			if cb != nil && k < cb.slotN && cdlStackStampMatch(cb, k, v) {
+			// opt133: stamp-match keeps prior LiveObj pin (same identity).
+			if cb != nil && k < oldN && cdlStackStampMatch(cb, k, v) {
 				continue
 			}
 			cdlWriteSlot(v, &p.slots[k])
@@ -629,9 +1049,14 @@ func cdlSyncOutKeepSnaps(L *State, p *C.lua_State) {
 			}
 		}
 		if cb != nil {
+			// opt136: bulk clear shrunk live-pin tail (*Table, not Value).
+			if n < oldN {
+				clear(cb.slotLive[n:oldN])
+			}
 			cb.slotN = n
 		}
 	} else if cb != nil {
+		clear(cb.slotLive[:cb.slotN])
 		cb.slotN = 0
 	}
 	fv := &L.stack[funcIdx]
@@ -644,9 +1069,11 @@ func cdlSyncOutKeepSnaps(L *State, p *C.lua_State) {
 		p.nupvals = C.int(nup)
 		clPtr := unsafe.Pointer(cl)
 		if cb != nil && cb.syncCl == clPtr && cb.upN == nup {
+			cb.syncClLive = cl
 			for k := 0; k < nup; k++ {
 				v := &cl.upvalue[k]
 				if cdlUpStampMatch(cb, k, v) {
+					cb.upLive[k] = cdlLiveObj(v)
 					continue
 				}
 				cdlFillSlot(v, &p.upvals[k])
@@ -661,13 +1088,18 @@ func cdlSyncOutKeepSnaps(L *State, p *C.lua_State) {
 			}
 			if cb != nil {
 				cb.syncCl = clPtr
+				cb.syncClLive = cl
 				cb.upN = nup
 			}
 		}
 	} else {
 		p.nupvals = 0
 		if cb != nil {
+			if cb.upN > 0 {
+				clear(cb.upLive[:cb.upN])
+			}
 			cb.syncCl = nil
+			cb.syncClLive = nil
 			cb.upN = 0
 		}
 	}
@@ -846,6 +1278,22 @@ func cdlFlushTape(L *State, p *C.lua_State) {
 		case C.CDL_OP_PUSHSNAPVAL:
 			L.checkStack(1)
 			L.stack[L.top] = L.cBridge.snapVals[int(op.a)&(cdlSnapSlots-1)][int(op.i)&(cdlSnapEntries-1)]
+			L.top++
+		case C.CDL_OP_PUSHITERKEY:
+			L.checkStack(1)
+			L.stack[L.top] = L.cBridge.iterBuf.keys[int(op.a)&(cdlIterMax-1)][int(op.i)&(cdlIterChunk-1)]
+			L.top++
+		case C.CDL_OP_PUSHITERVAL:
+			L.checkStack(1)
+			L.stack[L.top] = L.cBridge.iterBuf.vals[int(op.a)&(cdlIterMax-1)][int(op.i)&(cdlIterChunk-1)]
+			L.top++
+		case C.CDL_OP_PUSHSUBKEY:
+			L.checkStack(1)
+			L.stack[L.top] = L.cBridge.iterBuf.subKeys[int(op.i)&(cdlSubEntries-1)]
+			L.top++
+		case C.CDL_OP_PUSHSUBVAL:
+			L.checkStack(1)
+			L.stack[L.top] = L.cBridge.iterBuf.subVals[int(op.i)&(cdlSubEntries-1)]
 			L.top++
 		case C.CDL_OP_PUSHLNGSTR:
 			blk := op.p

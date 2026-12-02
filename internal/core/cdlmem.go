@@ -561,6 +561,16 @@ func (b *cstateBlock) release() {
 				cp.str_cap = 0
 				cgoFree(ar)
 			}
+			if cp.iter_chunks != nil {
+				ic := unsafe.Pointer(cp.iter_chunks)
+				cp.iter_chunks = nil
+				cgoFree(ic)
+			}
+			if cp.sub_pool != nil {
+				sp := unsafe.Pointer(cp.sub_pool)
+				cp.sub_pool = nil
+				cgoFree(sp)
+			}
 			cgoFree(base)
 		}
 		cstateLive.Add(-1)

@@ -61,12 +61,57 @@ func luaF_newCclosure(L *State, nupvals int) *CClosure {
 	return cl
 }
 
+// Single-allocation LClosure + inline upval backing (opt166).
+// LClosure is 40B (48B Go size class), so lClosureUp1 fits in the exact same
+// 48B class with zero extra memory while halving heap allocations & GC objects.
+type lClosureUp1 struct {
+	cl LClosure
+	up [1]*UpVal
+}
+type lClosureUp2 struct {
+	cl LClosure
+	up [2]*UpVal
+}
+type lClosureUp4 struct {
+	cl LClosure
+	up [4]*UpVal
+}
+type lClosureUp8 struct {
+	cl LClosure
+	up [8]*UpVal
+}
+
 // luaF_newLclosure creates a Lua closure (lfunc.c).
 // C: p = NULL; while (n--) c->upvals[n] = NULL. Go zero-value p is nil.
 func luaF_newLclosure(L *State, nupvals int) *LClosure {
-	cl := &LClosure{nupvalues: nupvals}
-	cl.upvals = make([]*UpVal, nupvals) /* C: while (n--) c->upvals[n] = NULL */
-	return cl
+	switch {
+	case nupvals == 0:
+		return &LClosure{}
+	case nupvals == 1:
+		a := &lClosureUp1{}
+		a.cl.nupvalues = 1
+		a.cl.upvals = a.up[:]
+		return &a.cl
+	case nupvals == 2:
+		a := &lClosureUp2{}
+		a.cl.nupvalues = 2
+		a.cl.upvals = a.up[:]
+		return &a.cl
+	case nupvals <= 4:
+		a := &lClosureUp4{}
+		a.cl.nupvalues = nupvals
+		a.cl.upvals = a.up[:nupvals]
+		return &a.cl
+	case nupvals <= 8:
+		a := &lClosureUp8{}
+		a.cl.nupvalues = nupvals
+		a.cl.upvals = a.up[:nupvals]
+		return &a.cl
+	default:
+		cl := &LClosure{nupvalues: nupvals}
+		cl.upvals = make([]*UpVal, nupvals) /* C: while (n--) c->upvals[n] = NULL */
+		return cl
+	}
 }
 
 /*

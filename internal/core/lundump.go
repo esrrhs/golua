@@ -156,6 +156,9 @@ func (S *LoadState) loadConstants(f *Proto) {
 			if ts == nil {
 				S.loadError("corrupted")
 			}
+			if ts.tt == LUA_VSHRSTR {
+				ts = S.L.g.strt.pin(ts)
+			}
 			setsvalue(o, ts) /* C: setsvalue2n (barrier; Go GC N/A) */
 		default:
 			/* C: lua_assert(0) (no-op in release → leaves nil). Go: reject. */

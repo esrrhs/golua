@@ -144,8 +144,9 @@ type globalState struct {
 	warnf      WarnFunc
 	udWarn     any
 	memErrMsg  *TString
-	gcDebt     int  // allocations since the last collector step
-	closing    bool // 'gcstp & GCSTPCLS': no new '__gc' once the state closes
+	gcDebt          int // allocations since the last collector step
+	gcInternFlushN  int // gcStep counter; throttles short-string intern flush
+	closing         bool // 'gcstp & GCSTPCLS': no new '__gc' once the state closes
 	closed     bool // true once closeFinalizers has finished draining
 
 	// pendingRun is the queue of finalizers handed over by Go and not
@@ -435,6 +436,13 @@ func (L *State) reallocStack(newsize int) {
 	copy(ns, L.stack)
 	L.stack = ns
 	L.stackLast = newsize
+	// VM keeps a raw stkPtr into L.stack; force trap so luaV_execute
+	// reloads it after grow (needed for hookless path).
+	for ci := L.ci; ci != nil; ci = ci.prev {
+		if isLua(ci) {
+			ci.trap = true
+		}
+	}
 }
 
 // growStackNoRaise is luaD_growstack (ldo.c) with an optional non-raising

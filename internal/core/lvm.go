@@ -188,7 +188,6 @@ func tostringInPlace(L *State, o *Value) bool {
 
 // luaV_finishget finishes a table access 'val = t[key]' (lvm.c).
 func luaV_finishget(L *State, t, key *Value, val int, slot *Value) {
-	L.migrateNested()
 	var tCopy Value
 	for loop := 0; loop < MAXTAGLOOP; loop++ {
 		var tmv Value
@@ -209,20 +208,40 @@ func luaV_finishget(L *State, t, key *Value, val int, slot *Value) {
 				setnilvalue(&L.stack[val]) /* result is nil */
 				return
 			}
-			tmv = slotVal(tm)
-			if ttisnil(&tmv) {
-				setnilvalue(&L.stack[val])
-				return
+			if tm.tt&BIT_WEAK == 0 {
+				tmv = *tm
+			} else {
+				tmv = slotVal(tm)
+				if ttisnil(&tmv) {
+					setnilvalue(&L.stack[val])
+					return
+				}
 			}
 		}
 		if ttisfunction(&tmv) { /* is metamethod a function? */
+			L.migrateNested()
 			luaT_callTMres(L, &tmv, t, key, val)
 			return
 		}
 		tCopy = tmv
 		t = &tCopy /* else try to access 'tm[key]' */
-		slot = vmFastGet(L, t, key)
+		if t.tt == ctb(LUA_VTABLE) {
+			h := hvalue(t)
+			if key.tt == shrstrKeytt {
+				slot = luaH_getshortstr(h, tsvalue(key))
+			} else if key.tt == LUA_VNUMINT {
+				slot = luaH_getint(h, key.i)
+			} else {
+				slot = luaH_get(L, h, key)
+			}
+		} else {
+			slot = nil
+		}
 		if slot != nil && !isempty(slot) {
+			if slot.tt&BIT_WEAK == 0 {
+				L.stack[val] = *slot
+				return
+			}
 			if sv := slotVal(slot); !isempty(&sv) {
 				L.stack[val] = sv
 				return
@@ -234,7 +253,6 @@ func luaV_finishget(L *State, t, key *Value, val int, slot *Value) {
 
 // luaV_finishset finishes a table assignment 't[key] = val' (lvm.c).
 func luaV_finishset(L *State, t, key, val *Value, slot *Value) {
-	L.migrateNested()
 	var tCopy Value
 	for loop := 0; loop < MAXTAGLOOP; loop++ {
 		var tmv Value
@@ -242,7 +260,11 @@ func luaV_finishset(L *State, t, key, val *Value, slot *Value) {
 			h := hvalue(t)
 			tm := fasttm(L, h.metatable, TM_NEWINDEX)
 			if tm != nil {
-				tmv = slotVal(tm)
+				if tm.tt&BIT_WEAK == 0 {
+					tmv = *tm
+				} else {
+					tmv = slotVal(tm)
+				}
 			}
 			if tm == nil || ttisnil(&tmv) { /* no metamethod? */
 				luaH_setval(L, h, key, val) /* 5.3.4: nilobject→newkey then setobj2t */
@@ -262,6 +284,7 @@ func luaV_finishset(L *State, t, key, val *Value, slot *Value) {
 			}
 		}
 		if ttisfunction(&tmv) { /* is metamethod a function? */
+			L.migrateNested()
 			luaT_callTM(L, &tmv, t, key, val)
 			return
 		}
@@ -336,51 +359,118 @@ func savestate(L *State, ci *CallInfo, pc int) {
 }
 
 //go:noinline
-func vmGetSlow(L *State, ci *CallInfo, pc int, t, rc *Value, ra int) {
-	slot := vmFastGet(L, t, rc)
-	if slot != nil && !isempty(slot) {
-		if slot.tt&BIT_WEAK == 0 {
-			setobj(&L.stack[ra], slot)
+func vmGetSlow(L *State, ci *CallInfo, pc int, t, rc *Value, ra int, probed bool) {
+	if !probed {
+		if t.tt != ctb(LUA_VTABLE) {
+			savestate(L, ci, pc)
+			luaV_finishget(L, t, rc, ra, nil)
 			return
 		}
-		if sv := slotVal(slot); !isempty(&sv) {
-			setobj(&L.stack[ra], &sv)
+		h := hvalue(t)
+		var slot *Value
+		if rc.tt == shrstrKeytt {
+			slot = luaH_getshortstr(h, tsvalue(rc))
+		} else if rc.tt == LUA_VNUMINT {
+			slot = luaH_getint(h, rc.i)
+		} else {
+			slot = luaH_get(L, h, rc)
+		}
+		if !isempty(slot) {
+			if slot.tt&BIT_WEAK == 0 {
+				L.stack[ra] = *slot
+				return
+			}
+			if sv := slotVal(slot); !isempty(&sv) {
+				L.stack[ra] = sv
+				return
+			}
+		}
+	}
+	// t is known to be a table and t[rc] is empty/absent.
+	// Fast 1-hop non-weak __index table lookup (dominates Lua OO method/field reads).
+	mt := hvalue(t).metatable
+	if mt == nil {
+		setnilvalue(&L.stack[ra])
+		return
+	}
+	tm := fasttm(L, mt, TM_INDEX)
+	if tm == nil {
+		setnilvalue(&L.stack[ra])
+		return
+	}
+	if tm.tt == ctb(LUA_VTABLE) {
+		tmh := hvalue(tm)
+		var slot *Value
+		if rc.tt == shrstrKeytt {
+			slot = luaH_getshortstr(tmh, tsvalue(rc))
+		} else if rc.tt == LUA_VNUMINT {
+			slot = luaH_getint(tmh, rc.i)
+		} else {
+			slot = luaH_get(L, tmh, rc)
+		}
+		if !isempty(slot) && slot.tt&BIT_WEAK == 0 {
+			L.stack[ra] = *slot
 			return
 		}
 	}
 	savestate(L, ci, pc)
-	luaV_finishget(L, t, rc, ra, slot)
+	luaV_finishget(L, t, rc, ra, &luaO_nilobject)
 }
 
 //go:noinline
-func vmSetSlow(L *State, ci *CallInfo, pc int, t, rb, rc *Value) {
-	slot := vmFastGet(L, t, rb)
-	if slot != nil && !isempty(slot) {
-		luaH_setSlotVal(L, hvalue(t), slot, rc)
+func vmSetSlow(L *State, ci *CallInfo, pc int, t, rb, rc *Value, probed bool) {
+	if probed {
+		// Caller already proved t is a non-weak, non-MT table and shrstr key rb
+		// is absent from t.nodes (nd.next == 0). Skip redundant vmFastGet + luaH_get.
+		h := hvalue(t)
+		mt := h.metatable
+		if mt == nil || fasttm(L, mt, TM_NEWINDEX) == nil {
+			cdlNoteTableWrite(L, h)
+			slot := luaH_newkey(L, h, rb)
+			*slot = *rc
+			h.flags = 0
+			h.modeCached = false
+			return
+		}
+		savestate(L, ci, pc)
+		luaV_finishset(L, t, rb, rc, &luaO_nilobject)
+		return
+	}
+	if t.tt != ctb(LUA_VTABLE) {
+		savestate(L, ci, pc)
+		luaV_finishset(L, t, rb, rc, nil)
+		return
+	}
+	h := hvalue(t)
+	var slot *Value
+	if rb.tt == shrstrKeytt {
+		slot = luaH_getshortstr(h, tsvalue(rb))
+	} else if rb.tt == LUA_VNUMINT {
+		slot = luaH_getint(h, rb.i)
+	} else {
+		slot = luaH_get(L, h, rb)
+	}
+	if !isempty(slot) {
+		luaH_setSlotVal(L, h, slot, rc)
+		return
+	}
+	// Fast direct insert/write when non-MT, non-weak, no __newindex, and key is
+	// shrstr or int (cannot raise nil/NaN error and never weakened on nil store).
+	mt := h.metatable
+	if !h.isMT && (rb.tt == shrstrKeytt || rb.tt == LUA_VNUMINT) &&
+		(mt == nil || (h.weakMode == 0 && mt.modeCached && mt.cachedMode == 0)) &&
+		(mt == nil || fasttm(L, mt, TM_NEWINDEX) == nil) {
+		cdlNoteTableWrite(L, h)
+		if slot == &luaO_nilobject {
+			slot = luaH_newkey(L, h, rb)
+		}
+		*slot = *rc
+		h.flags = 0
+		h.modeCached = false
 		return
 	}
 	savestate(L, ci, pc)
 	luaV_finishset(L, t, rb, rc, slot)
-}
-
-//go:noinline
-func vmSelfSlow(L *State, ci *CallInfo, pc int, rb, rc *Value, ra int) {
-	var slot *Value
-	if ttistable(rb) {
-		slot = luaH_getstr(L, hvalue(rb), tsvalue(rc))
-		if !ttisnil(slot) {
-			if slot.tt&BIT_WEAK == 0 {
-				setobj(&L.stack[ra], slot)
-				return
-			}
-			if sv := slotVal(slot); !ttisnil(&sv) {
-				setobj(&L.stack[ra], &sv)
-				return
-			}
-		}
-	}
-	savestate(L, ci, pc)
-	luaV_finishget(L, rb, rc, ra, slot)
 }
 
 //go:noinline
@@ -492,6 +582,77 @@ func luaH_newOpTable(L *State, b, c int) *Table {
 	return t
 }
 
+var (
+	vmBaseNextPtr      unsafe.Pointer
+	vmBaseIPairsAuxPtr unsafe.Pointer
+)
+
+func init() {
+	vmBaseNextPtr = funcptr(baseNext)
+	vmBaseIPairsAuxPtr = funcptr(baseIPairsAux)
+}
+
+// vmTForCall executes OP_TFORCALL (opt162), short-circuiting the standard
+// pairs (baseNext) and ipairs (baseIPairsAux) iterators directly without
+// luaD_call/precallC/prepCallInfo/SetTop/index2value/moveresults overhead.
+//go:noinline
+func vmTForCall(L *State, ra, cb, nres int) {
+	if L.hookmask == 0 {
+		fv := &L.stack[ra]
+		if fv.tt == LUA_VLCF {
+			if fv.p == vmBaseNextPtr {
+				tv := &L.stack[ra+1]
+				if tv.tt == ctb(LUA_VTABLE) {
+					t := hvalue(tv)
+					L.stack[cb] = L.stack[ra+2]
+					if luaH_next(L, t, cb) {
+						if nres < 2 {
+							setnilvalue(&L.stack[cb+1])
+						} else if nres > 2 {
+							clear(L.stack[cb+2 : cb+nres])
+						}
+					} else if nres > 0 {
+						clear(L.stack[cb : cb+nres])
+					}
+					return
+				}
+			} else if fv.p == vmBaseIPairsAuxPtr {
+				tv := &L.stack[ra+1]
+				kv := &L.stack[ra+2]
+				if tv.tt == ctb(LUA_VTABLE) && kv.tt == LUA_VNUMINT {
+					t := hvalue(tv)
+					if t.metatable == nil {
+						idx := kv.i + 1
+						var v *Value
+						if uint64(idx)-1 < uint64(t.sizearray) {
+							v = &t.array[idx-1]
+						} else {
+							v = luaH_getint(t, idx)
+						}
+						if !ttisnil(v) {
+							setivalue(&L.stack[cb], idx)
+							if nres >= 2 {
+								L.stack[cb+1] = *v
+								if nres > 2 {
+									clear(L.stack[cb+2 : cb+nres])
+								}
+							}
+						} else if nres > 0 {
+							clear(L.stack[cb : cb+nres])
+						}
+						return
+					}
+				}
+			}
+		}
+	}
+	L.stack[cb+2] = L.stack[ra+2]
+	L.stack[cb+1] = L.stack[ra+1]
+	L.stack[cb] = L.stack[ra]
+	L.top = cb + 3
+	luaD_call(L, cb, nres)
+}
+
 func luaV_execute(L *State, ci *CallInfo) {
 	/* C sets CIST_FRESH here; Go sets it in luaD_call instead.
 	   FLAG goroutine/sync-yield: resume re-enters execute on the yielded
@@ -557,18 +718,19 @@ func luaV_execute(L *State, ci *CallInfo) {
 					pc++
 				}
 			case OP_LOADNIL:
-				for b := i.B(); b >= 0; b-- {
-					setnilvalue(stkAt(stkPtr, ra))
-					ra++
-				}
+				// opt147: bulk clear live nil range (LUA_TNIL==0; not dead-stack opt125).
+				b := i.B()
+				clear(L.stack[ra : ra+b+1])
 			case OP_GETUPVAL:
 				*raPtr = *upvalValue(cl.upvals[i.B()])
 			case OP_GETTABUP:
 				upval := upvalValue(cl.upvals[i.B()])
 				rc := rkValPtr(stkPtr, kPtr, base, i.C())
+				probed := false
 				if upval.tt == ctb(LUA_VTABLE) {
 					t := hvalue(upval)
-					if t.metatable == nil {
+					mt := t.metatable
+					if mt == nil || (t.weakMode == 0 && mt.modeCached && mt.cachedMode == 0) {
 						if rc.tt == shrstrKeytt {
 							nodes := t.nodes
 							key := tsvalue(rc)
@@ -580,36 +742,54 @@ func luaV_execute(L *State, ci *CallInfo) {
 										*raPtr = nd.val
 										continue loop
 									}
-									setnilvalue(raPtr)
-									continue loop
+									if mt == nil {
+										setnilvalue(raPtr)
+										continue loop
+									}
+									probed = true
+									break
 								}
 								if nd.next == 0 {
-									setnilvalue(raPtr)
-									continue loop
+									if mt == nil {
+										setnilvalue(raPtr)
+										continue loop
+									}
+									probed = true
+									break
 								}
 								n += int(nd.next)
 							}
 						} else if rc.tt == LUA_VNUMINT {
 							if idx := uint64(rc.i) - 1; idx < uint64(t.sizearray) {
-								*raPtr = t.array[idx]
-								continue
+								v := &t.array[idx]
+								if !isempty(v) || mt == nil {
+									*raPtr = *v
+									continue
+								}
+								probed = true
 							}
 						}
 					}
 				}
-				vmGetSlow(L, ci, pc, upval, rc, ra)
+				vmGetSlow(L, ci, pc, upval, rc, ra, probed)
 				base = ci.base
 				stkPtr = unsafe.SliceData(L.stack)
 			case OP_GETTABLE:
 				rb := stkAt(stkPtr, base+i.B())
 				rc := rkValPtr(stkPtr, kPtr, base, i.C())
+				probed := false
 				if rb.tt == ctb(LUA_VTABLE) {
 					t := hvalue(rb)
-					if t.metatable == nil {
+					mt := t.metatable
+					if mt == nil || (t.weakMode == 0 && mt.modeCached && mt.cachedMode == 0) {
 						if rc.tt == LUA_VNUMINT {
 							if idx := uint64(rc.i) - 1; idx < uint64(t.sizearray) {
-								*raPtr = t.array[idx]
-								continue
+								v := &t.array[idx]
+								if !isempty(v) || mt == nil {
+									*raPtr = *v
+									continue
+								}
+								probed = true
 							}
 						} else if rc.tt == shrstrKeytt {
 							nodes := t.nodes
@@ -622,49 +802,86 @@ func luaV_execute(L *State, ci *CallInfo) {
 										*raPtr = nd.val
 										continue loop
 									}
-									setnilvalue(raPtr)
-									continue loop
+									if mt == nil {
+										setnilvalue(raPtr)
+										continue loop
+									}
+									probed = true
+									break
 								}
 								if nd.next == 0 {
-									setnilvalue(raPtr)
-									continue loop
+									if mt == nil {
+										setnilvalue(raPtr)
+										continue loop
+									}
+									probed = true
+									break
 								}
 								n += int(nd.next)
 							}
 						}
 					}
 				}
-				vmGetSlow(L, ci, pc, rb, rc, ra)
+				vmGetSlow(L, ci, pc, rb, rc, ra, probed)
 				base = ci.base
 				stkPtr = unsafe.SliceData(L.stack)
 			case OP_SETTABUP:
 				upval := upvalValue(cl.upvals[i.A()])
 				rb := rkValPtr(stkPtr, kPtr, base, i.B())
 				rc := rkValPtr(stkPtr, kPtr, base, i.C())
+				probed := false
 				if upval.tt == ctb(LUA_VTABLE) {
 					t := hvalue(upval)
-					if t.metatable == nil && !t.isMT && rb.tt == shrstrKeytt {
-						nodes := t.nodes
-						key := tsvalue(rb)
-						n := int(key.hash) & ((1 << t.lsizenode) - 1)
-						for {
-							nd := &nodes[n]
-							if nd.keytt == shrstrKeytt && (nd.kp == rb.p || luaS_eqshrstr((*TString)(nd.kp), key)) {
-								if !isempty(&nd.val) {
-									nd.val = *rc
+					mt := t.metatable
+					if !t.isMT && (mt == nil || (t.weakMode == 0 && mt.modeCached && mt.cachedMode == 0)) {
+						// opt142/opt175: int array & shrstr fast paths (metatable-aware).
+						if rb.tt == LUA_VNUMINT {
+							if idx := uint64(rb.i) - 1; idx < uint64(t.sizearray) {
+								slot := &t.array[idx]
+								if !isempty(slot) {
+									*slot = *rc
 									cdlNoteTableWrite(L, t)
-									continue loop
+									continue
 								}
-								break
+								if mt == nil || (mt.flags&(1<<TM_NEWINDEX)) != 0 {
+									t.flags = 0
+									t.modeCached = false
+									*slot = *rc
+									cdlNoteTableWrite(L, t)
+									continue
+								}
 							}
-							if nd.next == 0 {
-								break
+						} else if rb.tt == shrstrKeytt && !isdummy(t) {
+							nodes := t.nodes
+							key := tsvalue(rb)
+							n := int(key.hash) & ((1 << t.lsizenode) - 1)
+							for {
+								nd := &nodes[n]
+								if nd.keytt == shrstrKeytt && (nd.kp == rb.p || luaS_eqshrstr((*TString)(nd.kp), key)) {
+									if !isempty(&nd.val) {
+										nd.val = *rc
+										cdlNoteTableWrite(L, t)
+										continue loop
+									}
+									if mt == nil || (mt.flags&(1<<TM_NEWINDEX)) != 0 {
+										nd.val = *rc
+										t.flags = 0
+										t.modeCached = false
+										cdlNoteTableWrite(L, t)
+										continue loop
+									}
+									break
+								}
+								if nd.next == 0 {
+									probed = true
+									break
+								}
+								n += int(nd.next)
 							}
-							n += int(nd.next)
 						}
 					}
 				}
-				vmSetSlow(L, ci, pc, upval, rb, rc)
+				vmSetSlow(L, ci, pc, upval, rb, rc, probed)
 				base = ci.base
 				stkPtr = unsafe.SliceData(L.stack)
 			case OP_SETUPVAL:
@@ -672,26 +889,33 @@ func luaV_execute(L *State, ci *CallInfo) {
 			case OP_SETTABLE:
 				rb := rkValPtr(stkPtr, kPtr, base, i.B())
 				rc := rkValPtr(stkPtr, kPtr, base, i.C())
+				probed := false
 				if raPtr.tt == ctb(LUA_VTABLE) {
 					t := hvalue(raPtr)
-					if t.metatable == nil && !t.isMT {
+					mt := t.metatable
+					if !t.isMT && (mt == nil || (t.weakMode == 0 && mt.modeCached && mt.cachedMode == 0)) {
 						if rb.tt == LUA_VNUMINT {
 							if idx := uint64(rb.i) - 1; idx < uint64(t.sizearray) {
 								slot := &t.array[idx]
-								if isempty(slot) {
+								if !isempty(slot) {
+									*slot = *rc
+									cdlNoteTableWrite(L, t)
+									continue
+								}
+								if mt == nil || (mt.flags&(1<<TM_NEWINDEX)) != 0 {
 									t.flags = 0
 									t.modeCached = false
+									*slot = *rc
+									cdlNoteTableWrite(L, t)
+									continue
 								}
-								*slot = *rc
-								cdlNoteTableWrite(L, t)
-								continue
 							}
 						} else if rb.tt == shrstrKeytt && !isdummy(t) {
 							nodes := t.nodes
 							key := tsvalue(rb)
 							n := int(key.hash) & ((1 << t.lsizenode) - 1)
 							nd := &nodes[n]
-							if nd.keytt == LUA_VNIL {
+							if nd.keytt == LUA_VNIL && (mt == nil || (mt.flags&(1<<TM_NEWINDEX)) != 0) {
 								nd.keytt = shrstrKeytt
 								nd.kp = rb.p
 								nd.val = *rc
@@ -708,9 +932,17 @@ func luaV_execute(L *State, ci *CallInfo) {
 										cdlNoteTableWrite(L, t)
 										continue loop
 									}
+									if mt == nil || (mt.flags&(1<<TM_NEWINDEX)) != 0 {
+										nd.val = *rc
+										t.flags = 0
+										t.modeCached = false
+										cdlNoteTableWrite(L, t)
+										continue loop
+									}
 									break
 								}
 								if nd.next == 0 {
+									probed = true
 									break
 								}
 								n += int(nd.next)
@@ -718,7 +950,7 @@ func luaV_execute(L *State, ci *CallInfo) {
 						}
 					}
 				}
-				vmSetSlow(L, ci, pc, raPtr, rb, rc)
+				vmSetSlow(L, ci, pc, raPtr, rb, rc, probed)
 				base = ci.base
 				stkPtr = unsafe.SliceData(L.stack)
 			case OP_NEWTABLE:
@@ -732,27 +964,41 @@ func luaV_execute(L *State, ci *CallInfo) {
 				rb := stkAt(stkPtr, base+i.B())
 				*stkAt(stkPtr, ra+1) = *rb
 				rc := rkValPtr(stkPtr, kPtr, base, i.C())
-				if ttistable(rb) {
+				probed := false
+				if rb.tt == ctb(LUA_VTABLE) {
 					t := hvalue(rb)
-					if t.metatable == nil && rc.tt == shrstrKeytt {
+					mt := t.metatable
+					if (mt == nil || (t.weakMode == 0 && mt.modeCached && mt.cachedMode == 0)) && rc.tt == shrstrKeytt {
 						nodes := t.nodes
 						key := tsvalue(rc)
 						n := int(key.hash) & ((1 << t.lsizenode) - 1)
 						for {
 							nd := &nodes[n]
 							if nd.keytt == shrstrKeytt && (nd.kp == rc.p || luaS_eqshrstr((*TString)(nd.kp), key)) {
-								*raPtr = nd.val
-								continue loop
+								if !isempty(&nd.val) {
+									*raPtr = nd.val
+									continue loop
+								}
+								if mt == nil {
+									setnilvalue(raPtr)
+									continue loop
+								}
+								probed = true
+								break
 							}
 							if nd.next == 0 {
-								setnilvalue(raPtr)
-								continue loop
+								if mt == nil {
+									setnilvalue(raPtr)
+									continue loop
+								}
+								probed = true
+								break
 							}
 							n += int(nd.next)
 						}
 					}
 				}
-				vmSelfSlow(L, ci, pc, rb, rc, ra)
+				vmGetSlow(L, ci, pc, rb, rc, ra, probed)
 				base = ci.base
 				stkPtr = unsafe.SliceData(L.stack)
 			case OP_ADD:
@@ -1152,13 +1398,8 @@ func luaV_execute(L *State, ci *CallInfo) {
 				forprep(L, ra)
 				pc += i.sBx()
 			case OP_TFORCALL:
-				cb := ra + 3
-				*stkAt(stkPtr, cb+2) = *stkAt(stkPtr, ra+2)
-				*stkAt(stkPtr, cb+1) = *stkAt(stkPtr, ra+1)
-				*stkAt(stkPtr, cb) = *raPtr
-				L.top = cb + 3
 				ci.savedpc = pc
-				luaD_call(L, cb, i.C())
+				vmTForCall(L, ra, ra+3, i.C())
 				base = ci.base
 				stkPtr = unsafe.SliceData(L.stack)
 				L.top = ci.top

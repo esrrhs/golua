@@ -82,7 +82,7 @@ func ttypename(t int) string { return luaT_typenames[t+1] }
 // C also luaC_fix's each name; omitted — Go GC (IGNORE).
 func luaT_init(L *State) {
 	for i := 0; i < int(TM_N); i++ {
-		L.g.tmNames[i] = luaS_new(L, luaT_eventname[i])
+		L.g.tmNames[i] = L.g.strt.pin(luaS_new(L, luaT_eventname[i]))
 		/* C: luaC_fix(L, obj2gco(G(L)->tmname[i])); — Go GC */
 	}
 }

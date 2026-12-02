@@ -235,10 +235,24 @@ func cgoEnterState(L *State, p *C.lua_State) (uintptr, *State) {
 func cdlLeaveCFunc(L *State, p *C.lua_State, slot uintptr, prev *State, wasActive C.int) {
 	p.active = wasActive
 	p.synced = 0
+	p.no_mut = 0
 	p.snap_count = 0
 	p.iter_depth = 0
-	if L.cBridge != nil && L.cBridge.snapCount > 0 {
-		L.cBridge.clearSnaps()
+	if p.sub_cnt != 0 || p.sub_used != 0 {
+		p.sub_cnt = 0
+		p.sub_used = 0
+		if p.sub_pool != nil {
+			C.memset(unsafe.Pointer(&p.sub_pool.hdrs[0]), 0, C.size_t(unsafe.Sizeof(p.sub_pool.hdrs)))
+		}
+	}
+	if L.cBridge != nil {
+		if L.cBridge.snapCount > 0 {
+			L.cBridge.clearSnaps()
+		}
+		if L.cBridge.iterBuf != nil && (L.cBridge.iterBuf.used > 0 || L.cBridge.iterBuf.subUsed > 0) {
+			L.cBridge.clearIterBuf()
+		}
+		cdlClearLivePins(L.cBridge)
 	}
 	cgoLeaveFunc(L, slot, prev)
 }
@@ -930,28 +944,37 @@ func lua_setmetatable(p *C.lua_State, idx C.int) C.int {
 
 //export cdl_next_slow
 func cdl_next_slow(p *C.lua_State, idx C.int) C.int {
+	wasSynced := p != nil && p.active != 0 && p.synced == 1
+	minSlot := -1
+	if wasSynced {
+		minSlot = cdlTapePureStackMin(p)
+	}
 	L := stateOf(p)
 	absIdx := L.AbsIndex(idxInt(idx))
 	tv := index2value(L, absIdx)
-	wasNilKey := L.top > L.ci.funcIdx+absIdx && L.top == L.ci.funcIdx+absIdx+1 && ttisnil(&L.stack[L.top-1])
-	ok := L.Next(absIdx)
-	if ok && wasNilKey && ttistable(tv) && p != nil && p.active != 0 {
-		t := hvalue(tv)
-		if s := cdlSnapshotTable(L, p, t); s >= 0 && p.snaps[s].count >= 1 {
-			for p.iter_depth > 0 && int(p.iter_stack[p.iter_depth-1].tbl_abs) >= absIdx {
-				p.iter_depth--
-			}
-			if p.iter_depth < C.CDL_ITER_MAX {
-				fr := &p.iter_stack[p.iter_depth]
-				p.iter_depth++
-				fr.tbl_id = C.longlong(uintptr(unsafe.Pointer(t)))
-				fr.tbl_abs = C.int(absIdx)
-				fr.snap_idx = C.int(s)
-				fr.next_pos = 1
-			}
+	keyAbs := L.top - L.ci.funcIdx - 1
+	var ok bool
+	usedChunk := false
+	if keyAbs > absIdx && ttistable(tv) && p != nil && p.active != 0 {
+		if ok2, handled := cdlNextFillChunk(L, p, absIdx, keyAbs, hvalue(tv)); handled {
+			ok = ok2
+			usedChunk = true
 		}
 	}
-	cdlSyncOutKeepSnaps(L, p)
+	if !usedChunk {
+		ok = L.Next(absIdx)
+	}
+	if wasSynced && minSlot >= 0 {
+		if keyAbs-1 < minSlot {
+			minSlot = keyAbs - 1
+		}
+		if minSlot < 0 {
+			minSlot = 0
+		}
+		cdlSyncOutNextFast(L, p, minSlot, usedChunk && ok, keyAbs)
+	} else {
+		cdlSyncOutKeepSnaps(L, p)
+	}
 	return cBool(ok)
 }
 func lua_next(p *C.lua_State, idx C.int) C.int { return cdl_next_slow(p, idx) }

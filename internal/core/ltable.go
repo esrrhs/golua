@@ -254,9 +254,43 @@ func getfreepos(t *Table) int {
 	return -1 /* could not find a free place */
 }
 
-// smallTableAlloc co-allocates a small Table header together with inline
-// array and hash backing storage in a single heap object instead of 2–3
-// separate mallocgc calls on packet/tuple/object table creation.
+// Specialized single-allocation small table layouts (opt161).
+// Avoids allocating a 704-byte smallTableAlloc (8 Values + 8 nodes) for tiny
+// array-only, hash-only, or small mixed tables, slashing allocation zeroing,
+// RSS, and Go GC pointer-scan volume.
+type tableArr2Alloc struct {
+	t   Table
+	arr [2]Value
+}
+type tableArr4Alloc struct {
+	t   Table
+	arr [4]Value
+}
+type tableArr8Alloc struct {
+	t   Table
+	arr [8]Value
+}
+type tableHash1Alloc struct {
+	t     Table
+	nodes [1]node
+}
+type tableHash2Alloc struct {
+	t     Table
+	nodes [2]node
+}
+type tableHash4Alloc struct {
+	t     Table
+	nodes [4]node
+}
+type tableHash8Alloc struct {
+	t     Table
+	nodes [8]node
+}
+type tableMix44Alloc struct {
+	t     Table
+	arr   [4]Value
+	nodes [4]node
+}
 type smallTableAlloc struct {
 	t     Table
 	arr   [8]Value
@@ -275,44 +309,92 @@ func luaH_new(L *State) *Table {
 }
 
 // luaH_newSized creates a new table with preallocated array/hash capacity
-// when narr <= 8 && nrec <= 8 (infallible sizes), using a single allocation.
+// when narr <= 8 && nrec <= 8 (infallible sizes), using a single right-sized allocation.
 func luaH_newSized(L *State, narr, nrec uint32) *Table {
 	if narr == 0 && nrec == 0 {
 		return luaH_new(L)
 	}
-	if narr <= 8 && nrec <= 8 {
-		a := &smallTableAlloc{}
-		t := &a.t
-		if L != nil && L.g != nil {
-			t.setStateID(L.g.id)
-		}
-		t.flags = ^byte(0)
-		if narr > 0 {
-			t.array = a.arr[:narr]
-			t.sizearray = narr
-		}
-		if nrec == 0 {
-			setdummy(t)
-		} else {
-			var lsize byte
-			switch {
-			case nrec <= 1:
-				lsize = 0
-			case nrec <= 2:
-				lsize = 1
-			case nrec <= 4:
-				lsize = 2
-			default:
-				lsize = 3
-			}
-			sz := 1 << lsize
-			t.nodes = a.nodes[:sz]
-			t.lsizenode = lsize
-			t.lastfree = sz
-		}
-		return t
+	if narr > 8 || nrec > 8 {
+		return nil
 	}
-	return nil
+	var t *Table
+	if nrec == 0 {
+		switch {
+		case narr <= 2:
+			a := &tableArr2Alloc{}
+			t = &a.t
+			t.array = a.arr[:narr]
+		case narr <= 4:
+			a := &tableArr4Alloc{}
+			t = &a.t
+			t.array = a.arr[:narr]
+		default:
+			a := &tableArr8Alloc{}
+			t = &a.t
+			t.array = a.arr[:narr]
+		}
+		t.sizearray = narr
+		setdummy(t)
+	} else if narr == 0 {
+		switch {
+		case nrec <= 1:
+			a := &tableHash1Alloc{}
+			t = &a.t
+			t.nodes = a.nodes[:1]
+			t.lsizenode = 0
+			t.lastfree = 1
+		case nrec <= 2:
+			a := &tableHash2Alloc{}
+			t = &a.t
+			t.nodes = a.nodes[:2]
+			t.lsizenode = 1
+			t.lastfree = 2
+		case nrec <= 4:
+			a := &tableHash4Alloc{}
+			t = &a.t
+			t.nodes = a.nodes[:4]
+			t.lsizenode = 2
+			t.lastfree = 4
+		default:
+			a := &tableHash8Alloc{}
+			t = &a.t
+			t.nodes = a.nodes[:8]
+			t.lsizenode = 3
+			t.lastfree = 8
+		}
+	} else {
+		var lsize byte
+		switch {
+		case nrec <= 1:
+			lsize = 0
+		case nrec <= 2:
+			lsize = 1
+		case nrec <= 4:
+			lsize = 2
+		default:
+			lsize = 3
+		}
+		sz := 1 << lsize
+		if narr <= 4 && sz <= 4 {
+			a := &tableMix44Alloc{}
+			t = &a.t
+			t.array = a.arr[:narr]
+			t.nodes = a.nodes[:sz]
+		} else {
+			a := &smallTableAlloc{}
+			t = &a.t
+			t.array = a.arr[:narr]
+			t.nodes = a.nodes[:sz]
+		}
+		t.sizearray = narr
+		t.lsizenode = lsize
+		t.lastfree = sz
+	}
+	if L != nil && L.g != nil {
+		t.setStateID(L.g.id)
+	}
+	t.flags = ^byte(0)
+	return t
 }
 
 // luaH_setShortStrNoMT sets t[key] = *val on a table known to have metatable == nil.
@@ -338,6 +420,9 @@ func luaH_setShortStrNoMT(L *State, t *Table, key *TString, val *Value) {
 			cur := &nodes[n]
 			if cur.keytt == shrstrKeytt && (cur.kp == keyp || luaS_eqshrstr((*TString)(cur.kp), key)) {
 				cur.val = *val
+				if t.isMT {
+					invalidateTMcache(t)
+				}
 				return
 			}
 			nx := cur.next
@@ -547,7 +632,17 @@ func luaH_newkey(L *State, t *Table, key *Value) *Value {
 			luaG_runerror(L, "table index is NaN")
 		}
 	}
-	mp := mainpositionTV(L, t, key)
+	// Specialize shrstr/int main position: avoids mainpositionTV switch
+	// on the dominant lobby insert keys (~3.4% mainpositionTV on C-line).
+	var mp int
+	switch ttypetag(key) {
+	case LUA_VSHRSTR:
+		mp = hashstr(t, tsvalue(key))
+	case LUA_VNUMINT:
+		mp = hashint(t, ivalue(key))
+	default:
+		mp = mainpositionTV(L, t, key)
+	}
 	var mpk Value
 	if !isdummy(t) {
 		getnodekey(&mpk, &t.nodes[mp])
@@ -561,7 +656,15 @@ func luaH_newkey(L *State, t *Table, key *Value) *Value {
 			return luaH_set(L, t, key) /* insert key into grown table */
 		}
 		if !ttisnil(&mpk) && !ttisdeadkey(&mpk) {
-			othern := mainpositionTV(L, t, &mpk)
+			var othern int
+			switch ttypetag(&mpk) {
+			case LUA_VSHRSTR:
+				othern = hashstr(t, tsvalue(&mpk))
+			case LUA_VNUMINT:
+				othern = hashint(t, ivalue(&mpk))
+			default:
+				othern = mainpositionTV(L, t, &mpk)
+			}
 			if othern != mp { /* is colliding node out of its main position? */
 				/* yes; move colliding node into free position */
 				for othern+int(t.nodes[othern].next) != mp { /* find previous */
@@ -608,7 +711,7 @@ func luaH_getint(t *Table, key int64) *Value {
 	/* (1 <= key && key <= t->sizearray) */
 	if uint64(key)-1 < uint64(t.sizearray) {
 		slot := &t.array[key-1]
-		if t.metatable != nil && t.syncWeakMode()&weakVal != 0 {
+		if mt := t.metatable; mt != nil && !(t.weakMode == 0 && mt.modeCached && mt.cachedMode == 0) && t.syncWeakMode()&weakVal != 0 {
 			return checkSlot(slot)
 		}
 		return slot
@@ -618,7 +721,7 @@ func luaH_getint(t *Table, key int64) *Value {
 	for {
 		nd := &nodes[n]
 		if nd.keytt == LUA_VNUMINT && nd.ki == key {
-			if t.metatable != nil && t.syncWeakMode()&weakVal != 0 {
+			if mt := t.metatable; mt != nil && !(t.weakMode == 0 && mt.modeCached && mt.cachedMode == 0) && t.syncWeakMode()&weakVal != 0 {
 				return checkSlot(&nd.val)
 			}
 			return &nd.val
@@ -635,6 +738,7 @@ func luaH_getint(t *Table, key int64) *Value {
 // does not recompute the collectable tag on every node probe.
 const shrstrKeytt = uint8(LUA_VSHRSTR) | BIT_ISCOLLECTABLE
 
+
 // luaH_getshortstr searches a short-string key (ltable.c).
 //
 // Interned shorts compare by pointer identity (C eqshrstr). After a Go
@@ -647,7 +751,7 @@ func luaH_getshortstr(t *Table, key *TString) *Value {
 	for {
 		nd := &nodes[n]
 		if nd.keytt == shrstrKeytt && (nd.kp == keyp || luaS_eqshrstr((*TString)(nd.kp), key)) {
-			if t.metatable != nil && t.syncWeakMode()&weakVal != 0 {
+			if mt := t.metatable; mt != nil && !(t.weakMode == 0 && mt.modeCached && mt.cachedMode == 0) && t.syncWeakMode()&weakVal != 0 {
 				return checkSlot(&nd.val)
 			}
 			return &nd.val
@@ -781,7 +885,9 @@ func luaH_setvalSlow(t *Table, slot, value *Value, mode byte) {
 // luaH_setSlotVal writes value into an already-located non-empty slot of t.
 func luaH_setSlotVal(L *State, t *Table, slot, value *Value) {
 	cdlNoteTableWrite(L, t)
-	if t.metatable == nil && !t.isMT && uint8(value.tt-1) < BIT_WEAK-1 {
+	mt := t.metatable
+	if !t.isMT && uint8(value.tt-1) < BIT_WEAK-1 &&
+		(mt == nil || (t.weakMode == 0 && mt.modeCached && mt.cachedMode == 0)) {
 		setobj(slot, value)
 	} else {
 		luaH_setSlotValSlow(t, slot, value)

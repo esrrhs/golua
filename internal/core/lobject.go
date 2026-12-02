@@ -365,11 +365,13 @@ func setdeadvalue(v *Value) {
 
 // TString is the header for a Lua string value.
 type TString struct {
-	tt    int // LUA_VSHRSTR or LUA_VLNGSTR
-	extra byte
-	hash  uint32
-	val   string
-	cstr  unsafe.Pointer // a NUL-terminated copy, for lua_tolstring
+	tt     int // LUA_VSHRSTR or LUA_VLNGSTR
+	extra  byte
+	pinned bool // Go-only (opt173): bytecode constant/TM short string retained across strt.flush()
+	hash   uint32
+	val    string
+	cstr   unsafe.Pointer // a NUL-terminated copy, for lua_tolstring
+	hnext  *TString       // short-string intern open-hash chain (nil for long)
 }
 
 func (ts *TString) isShort() bool { return ts.tt == LUA_VSHRSTR }

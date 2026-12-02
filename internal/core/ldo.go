@@ -401,6 +401,22 @@ func prepCallInfo(L *State, funcIdx, nret int, mask uint16, top int) *CallInfo {
 
 // precallC runs a Go/C function frame (ldo.c Cfunc path) with goroutine adaptations.
 func precallC(L *State, funcIdx, nresults int, f GoFunc) int {
+	/* Fast lane: no debug hooks, no sync-coroutine migrate, stack already
+	   has LUA_MINSTACK room. Skips checkstack/grow and poscall hook work
+	   (~3% luaD_precall on C-line). */
+	needMigrate := L.co != nil && L.co.sync && L.inResumeSync && L.inVM &&
+		funcptr(f) != funcptr(coYield)
+	if L.hookmask == 0 && !needMigrate && L.stackLast-L.top > LUA_MINSTACK {
+		ci := prepCallInfo(L, funcIdx, nresults, 0, L.top+LUA_MINSTACK)
+		n := f(L)
+		if L.fastYield {
+			return 1
+		}
+		res := ci.funcIdx
+		L.ci = ci.prev
+		moveresults(L, L.top-n, res, n, nresults)
+		return 1
+	}
 	luaD_checkstack(L, LUA_MINSTACK) /* ensure minimum stack size */
 	ci := prepCallInfo(L, funcIdx, nresults, 0, L.top+LUA_MINSTACK)
 	if L.hookmask&dbMaskCall != 0 {
@@ -408,8 +424,7 @@ func precallC(L *State, funcIdx, nresults int, f GoFunc) int {
 	}
 	/* Goroutine adaptation: migrate off the resumer before entering a
 	   non-yield Go function from a synchronous coroutine in the VM. */
-	if L.co != nil && L.co.sync && L.inResumeSync && L.inVM &&
-		funcptr(f) != funcptr(coYield) {
+	if needMigrate {
 		ci.migrateFunc = f
 		panic(&migrateAbort{})
 	}
@@ -437,7 +452,33 @@ retry:
 		p := clLvalue(fv).p
 		n := L.top - funcIdx - 1     /* number of real arguments */
 		fsize := int(p.maxstacksize) /* frame size */
-		luaD_checkstack(L, fsize)
+		luaD_checkstack(L, fsize)    /* always grow first (skipping this crashed) */
+		/* Fast lane: fixed-arg, enough args, no hooks. Still checkstack +
+		   nil-fill new frame slots so Go GC never sees stale pointers. */
+		if p.isVararg == 0 && n >= int(p.numparams) && L.hookmask == 0 {
+			base := funcIdx + 1
+			newTop := base + fsize
+			// Zero-value Value is nil (tt==0); clear is a bulk memclr.
+			if L.top < newTop {
+				clear(L.stack[L.top:newTop])
+			}
+			ci := next_ci(L)
+			ci.nresults = nresults
+			ci.funcIdx = funcIdx
+			ci.base = base
+			L.top = newTop
+			ci.top = newTop
+			ci.savedpc = 0
+			ci.callstatus = CIST_LUA
+			ci.nExtraArgs = 0
+			if ci.goCont != nil {
+				ci.goCont = nil
+			}
+			if ci.migrateFunc != nil {
+				ci.migrateFunc = nil
+			}
+			return 0
+		}
 		var base int
 		nExtra := 0
 		if p.isVararg != 0 {

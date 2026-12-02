@@ -1,13 +1,10 @@
 // Translation of lstring.h / lstring.c (PUC-Lua 5.3.4).
 //
-// Short strings are interned in a strong map[string]*TString (Go stand-in
-// for C's stringtable hash + luaS_resize / internshrstr). A weak map made
-// the miss path several times slower than building the string (string.format
-// hot path). The map is capped (maxInternedShort): past the cap it is
-// dropped and later equal shorts become new objects. Equality compares
-// content, so a flushed entry still compares equal to a live one. While
-// cached, equal shorts stay the same object (what lua_topointer /
-// lua_rawsetp see). FLAG: Go intern map OK (BRIEF Go-GC).
+// Short strings are interned in a C-style open-hash table (bucketed
+// []*TString chains keyed by luaS_hash), not map[string]*TString. The map
+// kept a second copy of every short as the key; buckets store pointers
+// only. Cap maxInternedShort still drops the table under load. Equality
+// falls back to content after flush (luaS_eqshrstr). FLAG: Go-GC.
 //
 // GC helpers luaS_resize / luaS_remove / luaS_clearcache and STRCACHE are
 // omitted: Go GC + flush() replace them (intentional; see NOTES.md).
@@ -29,47 +26,199 @@ const (
 	LUAI_HASHLIMIT   = 5
 	MEMERRMSG        = "not enough memory" /* lstring.c */
 	maxInternedShort = 1 << 20             /* Go-only intern cap (FLAG) */
+	maxPinnedShort   = 1 << 16             /* opt173: cap pinned constant short strings */
+	minStrTabSize    = 128                 /* C MINSTRTABSIZE-ish; power of 2 */
 )
 
 /*
-** stringTable replaces C stringtable { TString **hash; int nuse; int size }.
-** Open-hash chains / luaS_resize are not ported; see FLAG in NOTES.md.
+** stringTable mirrors C stringtable { TString **hash; int nuse; int size }.
+** size is len(hash) and always a power of 2 so hash&mask works.
  */
 type stringTable struct {
-	short map[string]*TString
-	nuse  int
+	hash   []*TString // bucket heads; chains via TString.hnext
+	nuse   int
+	pinned int // count of ts.pinned entries retained across flush()
 }
 
 func newStringTable() *stringTable {
-	return &stringTable{short: make(map[string]*TString, 1024)}
+	return &stringTable{hash: make([]*TString, minStrTabSize)}
 }
 
-func (tb *stringTable) get(s string) *TString { return tb.short[s] }
+func (tb *stringTable) mask() uint32 {
+	return uint32(len(tb.hash) - 1)
+}
+
+func (tb *stringTable) get(s string, h uint32) *TString {
+	if tb == nil || len(tb.hash) == 0 {
+		return nil
+	}
+	for ts := tb.hash[h&tb.mask()]; ts != nil; ts = ts.hnext {
+		if ts.hash == h && ts.val == s {
+			return ts
+		}
+	}
+	return nil
+}
+
+func (tb *stringTable) getBytes(b []byte, h uint32) *TString {
+	if tb == nil || len(tb.hash) == 0 {
+		return nil
+	}
+	for ts := tb.hash[h&tb.mask()]; ts != nil; ts = ts.hnext {
+		if ts.hash == h && ts.val == string(b) {
+			return ts
+		}
+	}
+	return nil
+}
+
+// pin marks a live bytecode-constant / TM short string so stringTable.flush()
+// preserves its pointer identity (nd.kp == rc.p in OP_GETTABLE/luaH_getshortstr)
+// instead of forcing duplicate TString allocations and memeqbody fallbacks.
+func (tb *stringTable) pin(ts *TString) *TString {
+	if ts == nil || ts.tt != LUA_VSHRSTR || tb == nil {
+		return ts
+	}
+	if ts.pinned {
+		return ts
+	}
+	if existing := tb.get(ts.val, ts.hash); existing != nil {
+		if !existing.pinned && tb.pinned < maxPinnedShort {
+			existing.pinned = true
+			tb.pinned++
+		}
+		return existing
+	}
+	if tb.pinned < maxPinnedShort {
+		ts.pinned = true
+		tb.pinned++
+		tb.put(ts)
+	}
+	return ts
+}
 
 /*
-** flush drops the intern cache (Go substitute for GC unlink via luaS_remove).
-** A full collection must free short strings that nothing else references;
-** the cache is an extra root. Reachable strings stay; equality does not
-** require the cache (luaS_eqshrstr content fallback).
+** flush drops ephemeral entries from the intern cache (Go substitute for GC
+** unlink via luaS_remove), while retaining pinned bytecode-constant / TM short
+** strings so pointer-equality table lookups survive across flushes.
  */
 func (tb *stringTable) flush() {
 	if tb == nil || tb.nuse == 0 {
 		return
 	}
-	tb.short = make(map[string]*TString, 1024)
-	tb.nuse = 0
+	if tb.pinned == 0 {
+		// opt164: unlink hnext chains before dropping buckets so live TStrings
+		// do not keep dead short strings in their former bucket chain pinned.
+		for _, head := range tb.hash {
+			for ts := head; ts != nil; {
+				next := ts.hnext
+				ts.hnext = nil
+				ts = next
+			}
+		}
+		tb.hash = make([]*TString, minStrTabSize)
+		tb.nuse = 0
+		return
+	}
+	newSize := minStrTabSize
+	for newSize < tb.pinned*2 {
+		newSize *= 2
+	}
+	nh := make([]*TString, newSize)
+	mask := uint32(newSize - 1)
+	kept := 0
+	for _, head := range tb.hash {
+		for ts := head; ts != nil; {
+			next := ts.hnext
+			if ts.pinned {
+				i := ts.hash & mask
+				ts.hnext = nh[i]
+				nh[i] = ts
+				kept++
+			} else {
+				ts.hnext = nil
+			}
+			ts = next
+		}
+	}
+	tb.hash = nh
+	tb.nuse = kept
+	tb.pinned = kept
+}
+
+// flushEighth drops ~1/8 of buckets (rotating by gen) so most short-string
+// pointer identity survives between GC steps. Full flush remains for the
+// put() cap path. gen should increase monotonically (gcInternFlushN).
+func (tb *stringTable) flushEighth(gen int) {
+	if tb == nil || tb.nuse == 0 {
+		return
+	}
+	n := len(tb.hash)
+	if n == 0 {
+		return
+	}
+	stride := n / 8
+	if stride < 1 {
+		stride = 1
+	}
+	start := (gen * stride) % n
+	end := start + stride
+	if end > n {
+		end = n
+	}
+	for i := start; i < end; i++ {
+		var kept *TString
+		for ts := tb.hash[i]; ts != nil; {
+			next := ts.hnext
+			if ts.pinned {
+				ts.hnext = kept
+				kept = ts
+			} else {
+				ts.hnext = nil
+				tb.nuse--
+			}
+			ts = next
+		}
+		tb.hash[i] = kept
+	}
+	if tb.nuse < 0 {
+		tb.nuse = 0
+	}
+}
+
+func (tb *stringTable) resize(newSize int) {
+	if newSize < minStrTabSize {
+		newSize = minStrTabSize
+	}
+	nh := make([]*TString, newSize)
+	mask := uint32(newSize - 1)
+	for _, head := range tb.hash {
+		for ts := head; ts != nil; {
+			next := ts.hnext
+			i := ts.hash & mask
+			ts.hnext = nh[i]
+			nh[i] = ts
+			ts = next
+		}
+	}
+	tb.hash = nh
 }
 
 /*
-** put interns ts under s. Past the cap the cache is dropped so unbounded
-** short-string invention cannot pin every entry forever.
+** put interns ts (already hashed). Past the cap the cache is dropped so
+** unbounded short-string invention cannot pin every entry forever.
+** Grows when nuse exceeds bucket count (C: nuse > size → luaS_resize*2).
  */
-func (tb *stringTable) put(s string, ts *TString) {
+func (tb *stringTable) put(ts *TString) {
 	if tb.nuse >= maxInternedShort {
-		tb.short = make(map[string]*TString, 1024)
-		tb.nuse = 0
+		tb.flush()
 	}
-	tb.short[s] = ts
+	if tb.nuse >= len(tb.hash) {
+		tb.resize(len(tb.hash) * 2)
+	}
+	i := ts.hash & tb.mask()
+	ts.hnext = tb.hash[i]
+	tb.hash[i] = ts
 	tb.nuse++
 }
 
@@ -96,6 +245,17 @@ func luaS_hash(str string, seed uint32) uint32 {
 	step := (l >> LUAI_HASHLIMIT) + 1
 	for i := l; i >= step; i -= step {
 		h ^= (h << 5) + (h >> 2) + uint32(str[i-1]) /* cast_byte */
+	}
+	return h
+}
+
+// luaS_hashBytes is luaS_hash on a byte slice without allocating a string.
+func luaS_hashBytes(b []byte, seed uint32) uint32 {
+	l := len(b)
+	h := seed ^ uint32(l)
+	step := (l >> LUAI_HASHLIMIT) + 1
+	for i := l; i >= step; i -= step {
+		h ^= (h << 5) + (h >> 2) + uint32(b[i-1])
 	}
 	return h
 }
@@ -144,7 +304,7 @@ func luaS_init(L *State) {
 		L.g.strt = newStringTable() /* ≈ luaS_resize(L, MINSTRTABSIZE) */
 	}
 	if L.g.memErrMsg == nil {
-		L.g.memErrMsg = luaS_new(L, MEMERRMSG) /* no luaC_fix: Go GC */
+		L.g.memErrMsg = L.g.strt.pin(luaS_new(L, MEMERRMSG))
 	}
 }
 
@@ -165,17 +325,18 @@ func luaS_createlngstrobj(L *State, s string) *TString {
 }
 
 /*
-** internShort — lstring.c internshrstr (map lookup; no dead-resurrect /
-** open-hash chain / size*2 grow; Go map + put cap replace those).
+** internShort — lstring.c internshrstr (open-hash by luaS_hash; put cap
+** + flush replace C dead-resurrect / white unlink).
  */
 func (L *State) internShort(s string) *TString {
 	tb := L.g.strt
-	if ts := tb.get(s); ts != nil {
+	h := luaS_hash(s, L.g.seed)
+	if ts := tb.get(s, h); ts != nil {
 		return ts
 	}
 	/* createstrobj(L, l, LUA_TSHRSTR, h): extra zeroed by struct literal */
-	ts := &TString{tt: LUA_TSHRSTR, hash: luaS_hash(s, L.g.seed), val: s}
-	tb.put(s, ts)
+	ts := &TString{tt: LUA_TSHRSTR, hash: h, val: s}
+	tb.put(ts)
 	return ts
 }
 
@@ -198,12 +359,13 @@ func luaS_newlstr(L *State, s string) *TString {
 func luaS_newlstrBytes(L *State, b []byte) *TString {
 	if len(b) <= LUAI_MAXSHORTLEN { /* short string? */
 		tb := L.g.strt
-		if ts := tb.short[string(b)]; ts != nil {
+		h := luaS_hashBytes(b, L.g.seed)
+		if ts := tb.getBytes(b, h); ts != nil {
 			return ts
 		}
 		s := string(b)
-		ts := &TString{tt: LUA_TSHRSTR, hash: luaS_hash(s, L.g.seed), val: s}
-		tb.put(s, ts)
+		ts := &TString{tt: LUA_TSHRSTR, hash: h, val: s}
+		tb.put(ts)
 		return ts
 	}
 	return luaS_createlngstrobj(L, string(b))

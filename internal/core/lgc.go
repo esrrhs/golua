@@ -611,9 +611,6 @@ func (L *State) gcStep() bool {
 		return false
 	}
 	L.g.gcDebt++
-	if L.g.gcDebt <= 4 {
-		L.gcClearThreadStack()
-	}
 	if L.g.gcDebt%gcWeakStepDebt == 0 {
 		if gcWeakCount.Load() != 0 {
 			L.gcClearThreadStack()
@@ -627,7 +624,15 @@ func (L *State) gcStep() bool {
 	L.gcAwaitPending()
 	gcPruneWatch()
 	L.gcSweepWeak()
-	if L.g.strt != nil {
+	// Throttle intern flush: wiping every step destroys pointer identity
+	// for luaH_getshortstr (content compares / memeqbody). Flushing never
+	// lets the map pin unbounded shorts under load. Every 16th step is a
+	// compromise; put() still caps at maxInternedShort.
+	L.g.gcInternFlushN++
+	// 64: opt13 tried 256 (worse); opt25/opt64 flushEighth worse (~70–76%);
+	// opt26 no gcStep flush → pointer-to-free; opt44 tried 32 worse; opt58
+	// tried 128 then sweep/weak crash. put() still caps with full flush.
+	if L.g.strt != nil && L.g.gcInternFlushN%64 == 0 {
 		L.g.strt.flush()
 	}
 	if L.hasPending() {

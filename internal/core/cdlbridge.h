@@ -237,8 +237,9 @@ static inline void *cdl_dlopen_global(const char *path) { return NULL; }
 #define CDL_REGISTRYINDEX (-1001000)
 
 /* CDL slot flags */
-#define CDL_SLOT_HAS_PTR 1
-#define CDL_SLOT_NO_MT   2
+#define CDL_SLOT_HAS_PTR   1
+#define CDL_SLOT_NO_MT     2
+#define CDL_SLOT_EMPTY_TBL 4
 
 /* Lua 5.3 basic & variant tags matching lobject.go */
 #define CDL_TNONE          (-1)
@@ -283,10 +284,17 @@ static inline void *cdl_dlopen_global(const char *path) { return NULL; }
 #define CDL_OP_CHECKSTACK       21
 #define CDL_OP_PUSHSNAPKEY      22
 #define CDL_OP_PUSHSNAPVAL      23
+#define CDL_OP_PUSHITERKEY      24
+#define CDL_OP_PUSHITERVAL      25
+#define CDL_OP_PUSHSUBKEY       26
+#define CDL_OP_PUSHSUBVAL       27
 
 #define CDL_SNAP_SLOTS   4
-#define CDL_SNAP_ENTRIES 16
-#define CDL_ITER_MAX     4
+#define CDL_SNAP_ENTRIES 64
+#define CDL_ITER_MAX     16
+#define CDL_ITER_CHUNK   64
+#define CDL_SUB_TABLES   64
+#define CDL_SUB_ENTRIES  512
 
 typedef struct cdl_Slot {
   long long     i;
@@ -327,33 +335,59 @@ typedef struct cdl_TblSnap {
   cdl_Slot      vals[CDL_SNAP_ENTRIES];
 } cdl_TblSnap;
 
+typedef struct cdl_IterChunk {
+  cdl_Slot keys[CDL_ITER_CHUNK];
+  cdl_Slot vals[CDL_ITER_CHUNK];
+} cdl_IterChunk;
+
+typedef struct cdl_SubHdr {
+  long long tbl_id;
+  int       off;
+  int       count;
+} cdl_SubHdr;
+
+typedef struct cdl_SubPool {
+  cdl_SubHdr hdrs[CDL_SUB_TABLES];
+  cdl_Slot   keys[CDL_SUB_ENTRIES];
+  cdl_Slot   vals[CDL_SUB_ENTRIES];
+} cdl_SubPool;
+
 typedef struct cdl_IterFrame {
   long long tbl_id;
   int       tbl_abs;
+  int       key_abs;
   int       snap_idx;
+  int       sub_off;
+  int       count;
   int       next_pos;
+  int       eof;
 } cdl_IterFrame;
 
 struct lua_State {
-  uintptr_t     id; /* MUST remain at offset 0 */
-  int           active;
-  int           synced;
-  int           top;
-  int           nupvals;
-  int           globals_nomt;
-  int           op_len;
-  int           str_used;
-  int           str_cap;
-  char         *str_arena;
-  int           snap_count;
-  int           iter_depth;
-  cdl_Slot      slots[CDL_VSTACK_MAX];
-  cdl_Slot      upvals[CDL_UPVAL_MAX];
-  cdl_Op        tape[CDL_TAPE_MAX];
-  cdl_StrCache  str_cache[CDL_STRCACHE_SIZE];
-  cdl_GlbCache  glb_cache[CDL_GLBCACHE_SIZE];
-  cdl_TblSnap   snaps[CDL_SNAP_SLOTS];
-  cdl_IterFrame iter_stack[CDL_ITER_MAX];
+  uintptr_t      id; /* MUST remain at offset 0 */
+  int            active;
+  int            synced;
+  int            no_mut;
+  int            top;
+  int            nupvals;
+  int            globals_nomt;
+  int            op_len;
+  int            str_used;
+  int            str_cap;
+  char          *str_arena;
+  int            snap_count;
+  int            iter_depth;
+  int            sub_cnt;
+  int            sub_used;
+  cdl_IterChunk *iter_chunks;
+  cdl_SubPool   *sub_pool;
+  cdl_Slot       slots[CDL_VSTACK_MAX];
+  cdl_Slot       upvals[CDL_UPVAL_MAX];
+  cdl_Op         tape[CDL_TAPE_MAX];
+  cdl_StrCache   str_cache[CDL_STRCACHE_SIZE];
+  cdl_GlbCache   glb_cache[CDL_GLBCACHE_SIZE];
+  cdl_TblSnap    snaps[CDL_SNAP_SLOTS];
+  cdl_IterFrame  iter_stack[CDL_ITER_MAX];
 };
 
 static inline unsigned int cdl_str_hash(const char *s, size_t len) {

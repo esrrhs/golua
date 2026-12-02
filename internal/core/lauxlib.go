@@ -739,55 +739,92 @@ const (
 	tracebackLevels2 = 11 /* size of the second part of the stack */
 )
 
-// findField is 'findfield' (lauxlib.c): it searches 'obj' in the table on
-// top of the stack, recursively up to 'level' levels. On success it
-// returns the name, which is left pushed on the stack.
-func (L *State) findField(obj *Value, level int) (string, bool) {
-	if level == 0 || !L.IsTable(-1) {
-		return "", false /* not found */
+// findFieldTable searches 'obj' in table 't' (string keys only, up to 'level'
+// levels) directly over t.nodes without Lua stack push/pop or luaH_next/findIndex.
+func findFieldTable(t *Table, obj *Value, level int) (string, bool) {
+	if level == 0 || t == nil || isdummy(t) {
+		return "", false
 	}
-	L.PushNil()      /* start 'next' loop */
-	for L.Next(-2) { /* for each pair in table */
-		if L.Type(-2) == LUA_TSTRING { /* ignore non-string keys */
-			if luaV_rawequalobj(obj, &L.stack[L.top-1]) { /* found object? */
-				L.Pop(1) /* remove value (but keep name) */
-				s, _ := L.ToString(-1)
-				return s, true
+	objTT := obj.tt
+	objP := obj.p
+	if t.syncWeakMode() == 0 {
+		nodes := t.nodes
+		for j := range nodes {
+			nd := &nodes[j]
+			ktt := nd.keytt
+			if ktt != ctb(LUA_VSHRSTR) && ktt != ctb(LUA_VLNGSTR) {
+				continue
 			}
-			if _, ok := L.findField(obj, level-1); ok { /* try recursively */
-				/* stack: lib_name, lib_table, field_name (top) — C: */
-				L.Remove(-2)      /* remove table (but keep name) */
-				L.PushString(".") /* place '.' between the two names */
-				L.Insert(-2)
-				L.Concat(3) /* lib_name.field_name */
-				s, _ := L.ToString(-1)
-				return s, true
+			vtt := nd.val.tt
+			if vtt == LUA_VNIL {
+				continue
+			}
+			if vtt == objTT && nd.val.p == objP && luaV_rawequalobj(obj, &nd.val) {
+				return (*TString)(nd.kp).val, true
+			}
+			if level > 1 && vtt == ctb(LUA_VTABLE) {
+				if sub, ok := findFieldTable(hvalue(&nd.val), obj, level-1); ok {
+					return (*TString)(nd.kp).val + "." + sub, true
+				}
 			}
 		}
-		L.Pop(1) /* remove value */
+		return "", false
 	}
-	return "", false /* not found */
+	for j := 0; j < sizenode(t); j++ {
+		nd := &t.nodes[j]
+		_ = cleanNodeKey(nd)
+		v := checkSlot(&nd.val)
+		if ttisnil(v) {
+			continue
+		}
+		var nk Value
+		getnodekey(&nk, nd)
+		if ttype(&nk) != LUA_TSTRING {
+			continue
+		}
+		sv := slotVal(v)
+		if ttisnil(&sv) {
+			continue
+		}
+		if luaV_rawequalobj(obj, &sv) {
+			return tsvalue(&nk).val, true
+		}
+		if level > 1 && sv.tt == ctb(LUA_VTABLE) {
+			if sub, ok := findFieldTable(hvalue(&sv), obj, level-1); ok {
+				return tsvalue(&nk).val + "." + sub, true
+			}
+		}
+	}
+	return "", false
 }
 
 // globalFuncName is 'pushglobalfuncname' (lauxlib.c): it searches a name
 // for 'obj' among all loaded modules.
 func (L *State) globalFuncName(obj *Value) (string, bool) {
-	/* 'obj' points into the stack, and 'findField' pushes values while
-	   it searches -- which can reallocate the stack and leave the
-	   pointer dangling. C passes a stack index (so 'lua_rawequal' always
-	   re-reads it); copy the value to get the same safety. */
 	objCopy := *obj
-	top := L.GetTop()
-	L.GetField(LUA_REGISTRYINDEX, pkLoadedTable)
-	L.CheckStack(6) /* slots for 'findField' */
-	if name, ok := L.findField(&objCopy, 2); ok {
+	reg := hvalue(&L.g.registry)
+	var loaded *Table
+	if reg.metatable == nil {
+		if v := luaH_getstr(L, reg, luaS_new(L, pkLoadedTable)); v.tt == ctb(LUA_VTABLE) {
+			loaded = hvalue(v)
+		}
+	} else {
+		top := L.GetTop()
+		L.GetField(LUA_REGISTRYINDEX, pkLoadedTable)
+		if v := &L.stack[L.top-1]; v.tt == ctb(LUA_VTABLE) {
+			loaded = hvalue(v)
+		}
+		L.SetTop(top)
+	}
+	if loaded == nil {
+		return "", false
+	}
+	if name, ok := findFieldTable(loaded, &objCopy, 2); ok {
 		if strings.HasPrefix(name, "_G.") { /* name starts with '_G.'? */
 			name = name[3:] /* use the name without the prefix */
 		}
-		L.SetTop(top)
 		return name, true
 	}
-	L.SetTop(top) /* remove the loaded table */
 	return "", false
 }
 

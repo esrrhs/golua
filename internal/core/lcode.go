@@ -349,6 +349,9 @@ func addk(fs *FuncState, key, v *Value) int {
 }
 
 func luaK_stringK(fs *FuncState, s *TString) int {
+	if s.tt == LUA_VSHRSTR {
+		s = fs.ls.L.g.strt.pin(s)
+	}
 	var o Value
 	setsvalue(&o, s)
 	return addk(fs, &o, &o) /* use string itself as key */

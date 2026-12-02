@@ -21,8 +21,24 @@ const (
 	cdlUpvalMax     = 4   // CDL_UPVAL_MAX
 	cdlGlbCacheSize = 8
 	cdlSnapSlots    = 4
-	cdlSnapEntries  = 16
+	cdlSnapEntries  = 64 // CDL_SNAP_ENTRIES
+	cdlIterMax      = 16  // CDL_ITER_MAX
+	cdlIterChunk    = 64  // CDL_ITER_CHUNK
+	cdlSubTables    = 64  // CDL_SUB_TABLES
+	cdlSubEntries   = 512 // CDL_SUB_ENTRIES
 )
+
+// cdlIterGoBuf holds Go-side Value mirrors for C-side lua_next streaming chunks
+// and prefetched child sub-tables. Lazily allocated on first cdl_next_slow.
+type cdlIterGoBuf struct {
+	keys     [cdlIterMax][cdlIterChunk]Value
+	vals     [cdlIterMax][cdlIterChunk]Value
+	frameLen [cdlIterMax]int
+	used     int
+	subKeys  [cdlSubEntries]Value
+	subVals  [cdlSubEntries]Value
+	subUsed  int
+}
 
 type cBridgeCache struct {
 	strObjs   [cdlStrCacheSize]*TString
@@ -37,6 +53,7 @@ type cBridgeCache struct {
 	snapTbls  [cdlSnapSlots]*Table
 	snapKeys  [cdlSnapSlots][cdlSnapEntries]Value
 	snapVals  [cdlSnapSlots][cdlSnapEntries]Value
+	iterBuf   *cdlIterGoBuf
 
 	// Last Go values copied into the C virtual stack. A later sync skips a
 	// slot when the live value still matches, so C still holds it.
@@ -45,30 +62,50 @@ type cBridgeCache struct {
 	slotP  [cdlVStackMax]uintptr
 	slotMT [cdlVStackMax]uint8
 	slotN  int
+	// Typed pins avoid any-boxing cost of opt87/88.
+	slotLive [cdlVStackMax]*Table
+	upLive   [cdlUpvalMax]*Table
 
 	upTT   [cdlUpvalMax]int32
 	upI    [cdlUpvalMax]int64
 	upP    [cdlUpvalMax]uintptr
 	upMT   [cdlUpvalMax]uint8
 	upN    int
-	syncCl unsafe.Pointer
-}
-
-// cdlNoteTableWrite drops the C global cache when t is the cached globals
-// table. Writes to any other table leave it alone.
-func cdlNoteTableWrite(L *State, t *Table) {
-	if L == nil || t == nil {
-		return
-	}
-	cb := L.cBridge
-	if cb != nil && cb.glbClean && cb.glbTable == t {
-		cb.glbClean = false
-	}
+	syncCl     unsafe.Pointer
+	syncClLive *CClosure
 }
 
 func (cb *cBridgeCache) clearSnaps() {
 	for i := 0; i < cb.snapCount; i++ {
 		cb.snapTbls[i] = nil
+		// Drop Value copies so GC can reclaim table contents; previously
+		// only snapTbls was cleared and keys/vals kept pinning objects.
+		for j := range cb.snapKeys[i] {
+			cb.snapKeys[i][j] = Value{}
+			cb.snapVals[i][j] = Value{}
+		}
 	}
 	cb.snapCount = 0
+}
+
+func (cb *cBridgeCache) clearIterBuf() {
+	b := cb.iterBuf
+	if b == nil {
+		return
+	}
+	if b.used > 0 {
+		for i := 0; i < b.used; i++ {
+			if n := b.frameLen[i]; n > 0 {
+				clear(b.keys[i][:n])
+				clear(b.vals[i][:n])
+				b.frameLen[i] = 0
+			}
+		}
+		b.used = 0
+	}
+	if b.subUsed > 0 {
+		clear(b.subKeys[:b.subUsed])
+		clear(b.subVals[:b.subUsed])
+		b.subUsed = 0
+	}
 }
