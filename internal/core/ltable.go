@@ -127,13 +127,61 @@ func arrayindex(key *Value) uint32 {
 	return 0 /* 'key' did not match some condition */
 }
 
+// fastWeakMode returns t's weak mode without calling syncWeakModeSlow for
+// strong tables (no metatable, or non-weak cached metatable).
+func (t *Table) fastWeakMode() byte {
+	mt := t.metatable
+	if t.weakMode == 0 && (mt == nil || (mt.modeCached && mt.cachedMode == 0)) {
+		return 0
+	}
+	return t.syncWeakMode()
+}
+
 // findIndex returns the traversal index of a key (ltable.c 5.3.4 findindex).
 // First array part (via sizearray), then hash. Dead keys matched inline:
 // rawequalobj OR (deadkey && collectable && deadvalue==gcvalue).
 // No 5.4 equalkey(deadok).
 func findIndex(L *State, t *Table, key *Value) uint32 {
-	if ttisnil(key) {
+	if key.tt == LUA_VNIL {
 		return 0 /* first iteration */
+	}
+	if key.tt == LUA_VNUMINT {
+		if idx := uint64(key.i) - 1; idx < uint64(t.sizearray) {
+			return uint32(key.i)
+		}
+		nodes := t.nodes
+		n := hashint(t, key.i)
+		for {
+			nd := &nodes[n]
+			if nd.keytt == LUA_VNUMINT && nd.ki == key.i {
+				return uint32(n+1) + t.sizearray
+			}
+			nx := nd.next
+			if nx == 0 {
+				luaG_runerror(L, "invalid key to 'next'")
+			}
+			n += int(nx)
+		}
+	}
+	if key.tt == shrstrKeytt {
+		nodes := t.nodes
+		ts := tsvalue(key)
+		keyp := key.p
+		n := hashstr(t, ts)
+		for {
+			nd := &nodes[n]
+			if nd.keytt == shrstrKeytt && (nd.kp == keyp || luaS_eqshrstr((*TString)(nd.kp), ts)) {
+				return uint32(n+1) + t.sizearray
+			}
+			if nd.keytt == LUA_TDEADKEY && nd.kp == keyp {
+				return uint32(n+1) + t.sizearray
+			}
+			nx := nd.next
+			if nx == 0 {
+				luaG_runerror(L, "invalid key to 'next'")
+			}
+			n += int(nx)
+		}
 	}
 	i := arrayindex(key)
 	if i != 0 && i <= t.sizearray { /* is 'key' inside array part? */
@@ -160,9 +208,47 @@ func findIndex(L *State, t *Table, key *Value) uint32 {
 
 // luaH_next traverses a table (ltable.c). Key at keyIdx; value at keyIdx+1.
 func luaH_next(L *State, t *Table, keyIdx int) bool {
-	mode := t.syncWeakMode()
+	mode := t.fastWeakMode()
 	i := findIndex(L, t, &L.stack[keyIdx]) /* find original element */
-	for ; i < t.sizearray; i++ {           /* try first array part */
+	if mode == 0 {
+		asize := t.sizearray
+		if i < asize {
+			arr := t.array
+			for ; i < asize; i++ {
+				v := &arr[i]
+				if v.tt != LUA_VNIL {
+					setivalue(&L.stack[keyIdx], int64(i)+1)
+					L.stack[keyIdx+1] = *v
+					return true
+				}
+			}
+		}
+		nodes := t.nodes
+		hsize := sizenode(t)
+		for j := int(i) - int(asize); j < hsize; j++ {
+			nd := &nodes[j]
+			if nd.val.tt != LUA_VNIL {
+				ktt := nd.keytt
+				if ktt == LUA_VNIL || ktt == LUA_TDEADKEY {
+					continue
+				}
+				if ktt < BIT_WEAK {
+					L.stack[keyIdx] = Value{p: nd.kp, i: nd.ki, tt: ktt}
+				} else {
+					var nk Value
+					getnodekey(&nk, nd)
+					if ttisnil(&nk) || ttisdeadkey(&nk) {
+						continue
+					}
+					L.stack[keyIdx] = nk
+				}
+				L.stack[keyIdx+1] = nd.val
+				return true
+			}
+		}
+		return false
+	}
+	for ; i < t.sizearray; i++ { /* try first array part */
 		v := checkSlot(&t.array[i])
 		if !ttisnil(v) { /* a non-nil value? */
 			sv := slotVal(v)
@@ -190,12 +276,10 @@ func luaH_next(L *State, t *Table, keyIdx int) bool {
 			}
 			L.stack[keyIdx] = nk
 			L.stack[keyIdx+1] = sv
-			if mode != 0 {
-				/* For weak tables, clear any stale stack slots above keyIdx+2
-				   so a discarded result of next(t) does not stay pinned above top. */
-				for k := keyIdx + 2; k < len(L.stack); k++ {
-					setnilvalue(&L.stack[k])
-				}
+			/* For weak tables, clear any stale stack slots above keyIdx+2
+			   so a discarded result of next(t) does not stay pinned above top. */
+			for k := keyIdx + 2; k < len(L.stack); k++ {
+				setnilvalue(&L.stack[k])
 			}
 			return true
 		}
@@ -239,17 +323,19 @@ func setnodevector(L *State, t *Table, size uint32) {
 }
 
 // getfreepos returns a free position in the hash part (ltable.c).
-// Free = nil key (ttisnil(gkey)); dead keys are not free.
+// Free = nil key (keytt == LUA_VNIL); dead/weak keys are not free.
 func getfreepos(t *Table) int {
-	if !isdummy(t) {
-		for t.lastfree > 0 {
-			t.lastfree--
-			var k Value
-			getnodekey(&k, &t.nodes[t.lastfree])
-			if ttisnil(&k) {
-				return t.lastfree
+	if t.lastfree > 0 {
+		nodes := t.nodes
+		lf := t.lastfree
+		for lf > 0 {
+			lf--
+			if nodes[lf].keytt == LUA_VNIL {
+				t.lastfree = lf
+				return lf
 			}
 		}
+		t.lastfree = 0
 	}
 	return -1 /* could not find a free place */
 }
@@ -455,7 +541,7 @@ func luaH_free(L *State, t *Table) {}
 // Go exchanges hash via a temp table (C grows/shrinks in place); reinsert
 // of vanishing array slice + old hash matches C (GC/alloc ignored).
 func luaH_resize(L *State, t *Table, nasize uint32, nhsize uint32) {
-	mode := t.syncWeakMode()
+	mode := t.fastWeakMode()
 	oldFlags := t.flags
 	oldCachedMode := t.cachedMode
 	oldModeCached := t.modeCached
@@ -502,14 +588,47 @@ func luaH_resize(L *State, t *Table, nasize uint32, nhsize uint32) {
 
 	/* re-insert elements from hash part (C: j from oldhsize-1 downto 0) */
 	if oldHSize > 0 {
-		for j := oldHSize - 1; j >= 0; j-- {
-			var k Value
-			getnodekey(&k, &oldNodes[j])
-			v := checkSlot(&oldNodes[j].val)
-			if !ttisnil(v) && !ttisnil(&k) && !ttisdeadkey(&k) {
-				val := slotVal(v)
-				if !ttisnil(&val) {
-					luaH_setval(L, t, &k, &val)
+		if mode == 0 && !t.isMT {
+			for j := oldHSize - 1; j >= 0; j-- {
+				nd := &oldNodes[j]
+				if nd.val.tt == LUA_VNIL {
+					continue
+				}
+				ktt := nd.keytt
+				if ktt == LUA_VNIL || ktt == LUA_TDEADKEY {
+					continue
+				}
+				if ktt == LUA_VNUMINT {
+					if idx := uint64(nd.ki) - 1; idx < uint64(t.sizearray) {
+						t.array[idx] = nd.val
+						continue
+					}
+					var k Value
+					k.i, k.tt = nd.ki, LUA_VNUMINT
+					*luaH_newkey(L, t, &k) = nd.val
+					continue
+				}
+				var k Value
+				if ktt < BIT_WEAK {
+					k.p, k.i, k.tt = nd.kp, nd.ki, ktt
+				} else {
+					getnodekey(&k, nd)
+					if ttisnil(&k) || ttisdeadkey(&k) {
+						continue
+					}
+				}
+				*luaH_newkey(L, t, &k) = nd.val
+			}
+		} else {
+			for j := oldHSize - 1; j >= 0; j-- {
+				var k Value
+				getnodekey(&k, &oldNodes[j])
+				v := checkSlot(&oldNodes[j].val)
+				if !ttisnil(v) && !ttisnil(&k) && !ttisdeadkey(&k) {
+					val := slotVal(v)
+					if !ttisnil(&val) {
+						luaH_setval(L, t, &k, &val)
+					}
 				}
 			}
 		}
@@ -552,10 +671,11 @@ func countint(key *Value, nums *[MAXABITS + 1]uint32) int {
 	return 0
 }
 
-func numusearray(t *Table, nums *[MAXABITS + 1]uint32) uint32 {
+func numusearray(t *Table, nums *[MAXABITS + 1]uint32, weak bool) uint32 {
 	var ause uint32
 	i := uint32(1)
 	asize := t.sizearray
+	arr := t.array
 	for lg, ttlg := 0, uint32(1); lg <= MAXABITS; lg, ttlg = lg+1, ttlg*2 {
 		var lc uint32
 		lim := ttlg
@@ -565,9 +685,17 @@ func numusearray(t *Table, nums *[MAXABITS + 1]uint32) uint32 {
 				break
 			}
 		}
-		for ; i <= lim; i++ {
-			if !ttisnil(checkSlot(&t.array[i-1])) {
-				lc++
+		if !weak {
+			for ; i <= lim; i++ {
+				if arr[i-1].tt != LUA_VNIL {
+					lc++
+				}
+			}
+		} else {
+			for ; i <= lim; i++ {
+				if !ttisnil(checkSlot(&arr[i-1])) {
+					lc++
+				}
 			}
 		}
 		nums[lg] += lc
@@ -576,13 +704,42 @@ func numusearray(t *Table, nums *[MAXABITS + 1]uint32) uint32 {
 	return ause
 }
 
-func numusehash(t *Table, nums *[MAXABITS + 1]uint32, pna *uint32) int {
+func numusehash(t *Table, nums *[MAXABITS + 1]uint32, pna *uint32, weak bool) int {
 	totaluse := 0 /* total number of elements */
 	ause := 0     /* elements added to 'nums' (can go to array part) */
+	nodes := t.nodes
 	i := sizenode(t)
+	if !weak {
+		for i > 0 {
+			i--
+			n := &nodes[i]
+			if n.val.tt != LUA_VNIL {
+				ktt := n.keytt
+				if ktt == LUA_VNIL || ktt == LUA_TDEADKEY {
+					continue
+				}
+				if ktt == LUA_VNUMINT {
+					k := n.ki
+					if k > 0 && uint64(k) <= uint64(MAXASIZE) {
+						nums[luaO_ceillog2(uint32(k))]++
+						ause++
+					}
+				} else if ktt >= BIT_WEAK {
+					var kv Value
+					getnodekey(&kv, n)
+					if ttisnil(&kv) || ttisdeadkey(&kv) {
+						continue
+					}
+				}
+				totaluse++
+			}
+		}
+		*pna += uint32(ause)
+		return totaluse
+	}
 	for i > 0 {
 		i--
-		n := &t.nodes[i]
+		n := &nodes[i]
 		var k Value
 		getnodekey(&k, n)
 		v := checkSlot(&n.val)
@@ -598,12 +755,10 @@ func numusehash(t *Table, nums *[MAXABITS + 1]uint32, pna *uint32) int {
 // rehash recomputes sizes of both parts (ltable.c 5.3.4; no setlimittosize).
 func rehash(L *State, t *Table, ek *Value) {
 	var nums [MAXABITS + 1]uint32
-	for i := 0; i <= MAXABITS; i++ {
-		nums[i] = 0 /* reset counts (Go make-zero already; mirror C) */
-	}
-	na := numusearray(t, &nums)           /* count keys in array part */
-	totaluse := int(na)                   /* all those keys are integer keys */
-	totaluse += numusehash(t, &nums, &na) /* count keys in hash part */
+	weak := t.fastWeakMode() != 0
+	na := numusearray(t, &nums, weak)           /* count keys in array part */
+	totaluse := int(na)                         /* all those keys are integer keys */
+	totaluse += numusehash(t, &nums, &na, weak) /* count keys in hash part */
 	/* count extra key */
 	na += uint32(countint(ek, &nums))
 	totaluse++
@@ -618,11 +773,11 @@ func rehash(L *State, t *Table, ek *Value) {
 // cache / barrier). No nil-value early return — C always allocates the node.
 func luaH_newkey(L *State, t *Table, key *Value) *Value {
 	cdlNoteTableWrite(L, t)
-	mode := t.syncWeakMode()
-	if ttisnil(key) {
+	mode := t.fastWeakMode()
+	if key.tt == LUA_VNIL {
 		luaG_runerror(L, "table index is nil")
 	}
-	if ttisfloat(key) {
+	if key.tt == LUA_VNUMFLT {
 		f := fltvalue(key)
 		if k, ok := floatToIntEq(f); ok {
 			var aux Value
@@ -635,20 +790,30 @@ func luaH_newkey(L *State, t *Table, key *Value) *Value {
 	// Specialize shrstr/int main position: avoids mainpositionTV switch
 	// on the dominant lobby insert keys (~3.4% mainpositionTV on C-line).
 	var mp int
-	switch ttypetag(key) {
-	case LUA_VSHRSTR:
+	switch key.tt {
+	case shrstrKeytt:
 		mp = hashstr(t, tsvalue(key))
 	case LUA_VNUMINT:
-		mp = hashint(t, ivalue(key))
+		mp = hashint(t, key.i)
 	default:
 		mp = mainpositionTV(L, t, key)
 	}
+	nodes := t.nodes
+	if mode == 0 && !isdummy(t) && nodes[mp].val.tt == LUA_VNIL {
+		nd := &nodes[mp]
+		nd.kp = key.p
+		nd.ki = key.i
+		nd.keytt = key.tt
+		return &nd.val
+	}
 	var mpk Value
 	if !isdummy(t) {
-		getnodekey(&mpk, &t.nodes[mp])
-		_ = checkSlot(&t.nodes[mp].val)
+		getnodekey(&mpk, &nodes[mp])
+		if mode&weakVal != 0 {
+			_ = checkSlot(&nodes[mp].val)
+		}
 	}
-	if !ttisnil(&t.nodes[mp].val) || isdummy(t) { /* main position is taken? */
+	if nodes[mp].val.tt != LUA_VNIL || isdummy(t) { /* main position is taken? */
 		f := getfreepos(t) /* get a free place */
 		if f < 0 {         /* cannot find a free place? */
 			rehash(L, t, key) /* grow table */
@@ -657,53 +822,60 @@ func luaH_newkey(L *State, t *Table, key *Value) *Value {
 		}
 		if !ttisnil(&mpk) && !ttisdeadkey(&mpk) {
 			var othern int
-			switch ttypetag(&mpk) {
-			case LUA_VSHRSTR:
+			switch mpk.tt {
+			case shrstrKeytt:
 				othern = hashstr(t, tsvalue(&mpk))
 			case LUA_VNUMINT:
-				othern = hashint(t, ivalue(&mpk))
+				othern = hashint(t, mpk.i)
 			default:
 				othern = mainpositionTV(L, t, &mpk)
 			}
 			if othern != mp { /* is colliding node out of its main position? */
 				/* yes; move colliding node into free position */
-				for othern+int(t.nodes[othern].next) != mp { /* find previous */
-					if t.nodes[othern].next == 0 {
+				for othern+int(nodes[othern].next) != mp { /* find previous */
+					if nodes[othern].next == 0 {
 						break
 					}
-					othern += int(t.nodes[othern].next)
+					othern += int(nodes[othern].next)
 				}
-				if othern+int(t.nodes[othern].next) == mp {
-					t.nodes[othern].next = int32(f - othern) /* rechain to point to 'f' */
-					t.nodes[f] = t.nodes[mp]                 /* copy colliding node into free pos. */
-					if t.nodes[mp].next != 0 {
-						t.nodes[f].next += int32(mp - f) /* correct 'next' */
-						t.nodes[mp].next = 0             /* now 'mp' is free */
+				if othern+int(nodes[othern].next) == mp {
+					nodes[othern].next = int32(f - othern) /* rechain to point to 'f' */
+					nodes[f] = nodes[mp]                   /* copy colliding node into free pos. */
+					if nodes[mp].next != 0 {
+						nodes[f].next += int32(mp - f) /* correct 'next' */
+						nodes[mp].next = 0             /* now 'mp' is free */
 					}
-					setnilvalue(&t.nodes[mp].val)
+					setnilvalue(&nodes[mp].val)
 				} else {
 					/* Concurrent weak-key cleanup altered chain; chain from mp */
-					if t.nodes[mp].next != 0 {
-						t.nodes[f].next = int32((mp + int(t.nodes[mp].next)) - f)
+					if nodes[mp].next != 0 {
+						nodes[f].next = int32((mp + int(nodes[mp].next)) - f)
 					}
-					t.nodes[mp].next = int32(f - mp)
+					nodes[mp].next = int32(f - mp)
 					mp = f
 				}
 			} else { /* colliding node is in its own main position */
 				/* new node will go into free position */
-				if t.nodes[mp].next != 0 {
-					t.nodes[f].next = int32((mp + int(t.nodes[mp].next)) - f) /* chain new position */
+				if nodes[mp].next != 0 {
+					nodes[f].next = int32((mp + int(nodes[mp].next)) - f) /* chain new position */
 				}
-				t.nodes[mp].next = int32(f - mp)
+				nodes[mp].next = int32(f - mp)
 				mp = f
 			}
 		} else {
-			setnilvalue(&t.nodes[mp].val)
+			setnilvalue(&nodes[mp].val)
 		}
 	}
-	setnodekeyMode(&t.nodes[mp], key, mode)
+	if mode == 0 {
+		nd := &nodes[mp]
+		nd.kp = key.p
+		nd.ki = key.i
+		nd.keytt = key.tt
+		return &nd.val
+	}
+	setnodekeyMode(&nodes[mp], key, mode)
 	/* luaC_barrierback omitted (Go GC) */
-	return &t.nodes[mp].val
+	return &nodes[mp].val
 }
 
 // luaH_getint searches an integer key (ltable.c 5.3.4; sizearray bound).
@@ -840,7 +1012,7 @@ func luaH_set(L *State, t *Table, key *Value) *Value {
 // key and value when t is a weak table, and weakening deleted collectable
 // keys when value is nil so deleted keys are not pinned in strong tables.
 func luaH_setval(L *State, t *Table, key, value *Value) {
-	mode := t.syncWeakMode()
+	mode := t.fastWeakMode()
 	slot := luaH_set(L, t, key)
 	t.modeCached = false
 	if mode == 0 && !ttisnil(value) && value.tt&BIT_WEAK == 0 && !t.isMT {
