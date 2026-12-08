@@ -161,19 +161,19 @@ One run on an Intel Xeon (8 cores), PUC-Lua **5.3.4** against a cgo build of thi
 
 | workload | ratio | workload | ratio |
 | --- | ---: | --- | ---: |
-| startup | 2.44× | global | 2.29× |
-| nop | 1.80× | array | 2.39× |
-| intloop | 2.27× | hash | 1.73× |
-| floatloop | 2.55× | metaindex | 1.96× |
-| bitwise | 2.60× | ipairs | 1.99× |
-| fib | 1.57× | concat | 2.10× |
-| tailcall | 1.77× | strings | 1.30× |
-| call3 | 1.75× | sort | 1.76× |
-| upvalue | 1.71× | yield | 1.43× |
-| method | 2.09× | alloc | 1.94× |
-| pcall | 2.24× |  |  |
+| startup | 2.44× | global | 1.61× |
+| nop | 1.53× | array | 1.47× |
+| intloop | 1.34× | hash | 1.43× |
+| floatloop | 1.12× | metaindex | 1.39× |
+| bitwise | 1.15× | ipairs | 0.75× |
+| fib | 1.62× | concat | 1.52× |
+| tailcall | 1.45× | strings | 1.22× |
+| call3 | 1.64× | sort | 1.68× |
+| upvalue | 1.71× | yield | 1.15× |
+| method | 1.57× | alloc | 1.40× |
+| pcall | 2.16× |  |  |
 
-Most bytecode-heavy rows sit around 1.3–2.5×. `strings` (1.30×) and `yield` (1.43×) are closest to C: `string.format` formats directly into a non-escaping stack-local `luaL_Buffer` via `PrepBuffSize` + `strconv.AppendInt` and checks the short-string intern table before allocating. `startup` pays for the Go runtime.
+Most bytecode-heavy rows sit around 1.1–1.7×. `ipairs` (0.75×) is faster than C. `floatloop` (1.12×), `bitwise`/`yield` (1.15×) and `strings` (1.22×) are next: float arithmetic stays on the VM hot path, short-string concat copies into a stack buffer and checks the intern table before allocating, and `string.format` writes through a non-escaping stack-local `luaL_Buffer`. `startup` pays for the Go runtime.
 
 ## Known differences
 

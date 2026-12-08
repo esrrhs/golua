@@ -10,19 +10,22 @@
 //	sizeCclosure /
 //	sizeLclosure       → N/A under Go slice allocation
 //	isintwups(L)       → omitted (twups / Go GC)
-//	upisopen(up)       → uv.open (index-stack Spec)
+//	upisopen(up)       → uv.open; uv.ptr ≡ C UpVal.v
 package core
 
 import "unsafe"
 
 // UpVal is an upvalue: either open (pointing to a stack slot) or closed.
 // C (lfunc.h): TValue *v + refcount + union { open{next,touched} | value }.
-// Go: index-stack specialization (intentional); no refcount / twups (Go GC).
+// Go keeps idx for close/realloc (C adjusts pointers in correctstack) and a
+// direct ptr matching C's v, so the VM hot path does not re-index the stack.
+// No refcount / twups (Go GC).
 type UpVal struct {
 	open bool // ≡ upisopen: true while value lives in L.stack[idx]
 	idx  int  // stack index while open (C: v → StkId)
 	L    *State
-	v    Value // closed slot (C: u.value); open reads via upvalValue → stack
+	ptr  *Value // C UpVal.v: &L.stack[idx] when open, &v when closed
+	v    Value  // closed slot (C: u.value)
 }
 
 // CClosure is a Go function with upvalues (counterpart of a C closure).
@@ -122,6 +125,7 @@ func luaF_initupvals(L *State, cl *LClosure) {
 	for i := 0; i < cl.nupvalues; i++ {
 		uv := &UpVal{open: false} /* make it closed: value lives in uv.v */
 		setnilvalue(&uv.v)
+		uv.ptr = &uv.v
 		cl.upvals[i] = uv
 	}
 }
@@ -141,6 +145,7 @@ func luaF_findupval(L *State, level int) *UpVal {
 	}
 	/* not found: create a new upvalue */
 	uv := &UpVal{open: true, idx: level, L: L}
+	uv.ptr = &L.stack[level]
 	L.openupval = append(L.openupval, nil)
 	copy(L.openupval[i+1:], L.openupval[i:])
 	L.openupval[i] = uv
@@ -161,7 +166,8 @@ func luaF_close(L *State, level int) {
 			break
 		}
 		uv.v = L.stack[uv.idx] /* move value to upvalue slot */
-		uv.open = false        /* now current value lives here */
+		uv.ptr = &uv.v         /* now current value lives here */
+		uv.open = false
 		uv.L = nil
 		L.openupval[last] = nil /* do not pin closed UpVal in backing slice */
 		L.openupval = L.openupval[:last]

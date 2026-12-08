@@ -15,20 +15,17 @@ package core
 
 import (
 	"math"
-	"strings"
 	"unsafe"
 	"weak"
 )
 
 const MAXTAGLOOP = 2000
 
-// upvalValue returns the current value of an upvalue (open upvalues live
-// in the stack of their thread).
+// upvalValue returns the current value of an upvalue (C: *up->v).
+// Open upvalues hold a direct pointer into the stack; reallocStack
+// repairs those pointers the way C's correctstack does.
 func upvalValue(uv *UpVal) *Value {
-	if uv.open {
-		return &uv.L.stack[uv.idx]
-	}
-	return &uv.v
+	return uv.ptr
 }
 
 // luaV_div is integer floor division 'm // n' (lvm.c 5.3.4).
@@ -144,21 +141,33 @@ func luaV_concat(L *State, total int) {
 			L.stack[top-2] = L.stack[top-1] /* result is second operand */
 		} else {
 			/* at least two non-empty string values; get as many as possible */
-			parts := make([]string, 0, total)
-			totalLen := 0
-			parts = append(parts, tsvalue(o2).val)
-			totalLen += len(tsvalue(o2).val)
+			totalLen := len(tsvalue(o2).val)
 			for n = 1; n < total && tostringInPlace(L, &L.stack[top-n-1]); n++ {
-				s := tsvalue(&L.stack[top-n-1]).val
-				parts = append(parts, s)
-				totalLen += len(s)
+				totalLen += len(tsvalue(&L.stack[top-n-1]).val)
 			}
-			var sb strings.Builder
-			sb.Grow(totalLen)
-			for i := len(parts) - 1; i >= 0; i-- {
-				sb.WriteString(parts[i])
+			var ts *TString
+			if totalLen <= LUAI_MAXSHORTLEN {
+				/* PUC copy2buff into a stack buffer, then internshrstr. */
+				var buff [LUAI_MAXSHORTLEN]byte
+				off := 0
+				for i := n; i > 0; i-- {
+					s := tsvalue(&L.stack[top-i]).val
+					copy(buff[off:], s)
+					off += len(s)
+				}
+				ts = luaS_newlstrBytes(L, buff[:totalLen])
+			} else {
+				/* Long string: one allocation, copy parts in order. */
+				buf := make([]byte, totalLen)
+				off := 0
+				for i := n; i > 0; i-- {
+					s := tsvalue(&L.stack[top-i]).val
+					copy(buf[off:], s)
+					off += len(s)
+				}
+				ts = luaS_createlngstrobj(L, string(buf))
 			}
-			setsvalue(&L.stack[top-n], luaS_newlstr(L, sb.String()))
+			setsvalue(&L.stack[top-n], ts)
 		}
 		total -= n - 1 /* got 'n' strings to create one new */
 		L.top -= n - 1 /* popped 'n' strings and pushed one */
@@ -930,6 +939,11 @@ func luaV_execute(L *State, ci *CallInfo) {
 					setivalue(raPtr, ivalue(rb)+ivalue(rc))
 					continue
 				}
+				/* PUC 5.3.4: tonumber on both operands; numbers need no call-out. */
+				if ttisnumber(rb) && ttisnumber(rc) {
+					setfltvalue(raPtr, nvalue(rb)+nvalue(rc))
+					continue
+				}
 				vmBinOpSlow(L, ci, pc, OP_ADD, ra, rb, rc)
 				base = ci.base
 				stkPtr = unsafe.SliceData(L.stack)
@@ -940,6 +954,10 @@ func luaV_execute(L *State, ci *CallInfo) {
 					setivalue(raPtr, ivalue(rb)-ivalue(rc))
 					continue
 				}
+				if ttisnumber(rb) && ttisnumber(rc) {
+					setfltvalue(raPtr, nvalue(rb)-nvalue(rc))
+					continue
+				}
 				vmBinOpSlow(L, ci, pc, OP_SUB, ra, rb, rc)
 				base = ci.base
 				stkPtr = unsafe.SliceData(L.stack)
@@ -948,6 +966,10 @@ func luaV_execute(L *State, ci *CallInfo) {
 				rc := rkValPtr(stkPtr, kPtr, base, i.C())
 				if ttisinteger(rb) && ttisinteger(rc) {
 					setivalue(raPtr, ivalue(rb)*ivalue(rc))
+					continue
+				}
+				if ttisnumber(rb) && ttisnumber(rc) {
+					setfltvalue(raPtr, nvalue(rb)*nvalue(rc))
 					continue
 				}
 				vmBinOpSlow(L, ci, pc, OP_MUL, ra, rb, rc)
@@ -981,10 +1003,20 @@ func luaV_execute(L *State, ci *CallInfo) {
 				vmBinOpSlow(L, ci, pc, OP_IDIV, ra, rb, rc)
 				base = ci.base
 				stkPtr = unsafe.SliceData(L.stack)
-			case OP_POW, OP_DIV:
+			case OP_DIV: /* float division (always with floats) */
 				rb := rkValPtr(stkPtr, kPtr, base, i.B())
 				rc := rkValPtr(stkPtr, kPtr, base, i.C())
-				vmBinOpSlow(L, ci, pc, i.Op(), ra, rb, rc)
+				if ttisnumber(rb) && ttisnumber(rc) {
+					setfltvalue(raPtr, nvalue(rb)/nvalue(rc))
+					continue
+				}
+				vmBinOpSlow(L, ci, pc, OP_DIV, ra, rb, rc)
+				base = ci.base
+				stkPtr = unsafe.SliceData(L.stack)
+			case OP_POW:
+				rb := rkValPtr(stkPtr, kPtr, base, i.B())
+				rc := rkValPtr(stkPtr, kPtr, base, i.C())
+				vmBinOpSlow(L, ci, pc, OP_POW, ra, rb, rc)
 				base = ci.base
 				stkPtr = unsafe.SliceData(L.stack)
 			case OP_BAND:
@@ -1104,10 +1136,15 @@ func luaV_execute(L *State, ci *CallInfo) {
 			case OP_EQ:
 				rb := rkValPtr(stkPtr, kPtr, base, i.B())
 				rc := rkValPtr(stkPtr, kPtr, base, i.C())
-				savestate(L, ci, pc)
-				eq := luaV_equalobj(L, rb, rc)
-				base = ci.base
-				stkPtr = unsafe.SliceData(L.stack)
+				var eq bool
+				if ttisinteger(rb) && ttisinteger(rc) {
+					eq = ivalue(rb) == ivalue(rc)
+				} else {
+					savestate(L, ci, pc)
+					eq = luaV_equalobj(L, rb, rc)
+					base = ci.base
+					stkPtr = unsafe.SliceData(L.stack)
+				}
 				if eq == (i.A() != 0) {
 					ji := code[pc]
 					pc++

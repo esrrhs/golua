@@ -372,7 +372,9 @@ func TestNamesUpvaluesAndWeakClosures(t *testing.T) {
 
 	/* Open-upval list is ascending by stack index; close from high end (luaF_close). */
 	keep := &UpVal{open: true, L: L, idx: 0}
+	keep.ptr = &L.stack[0]
 	gone := &UpVal{open: true, L: L, idx: 1}
+	gone.ptr = &L.stack[1]
 	L.openupval = []*UpVal{keep, gone}
 	luaF_close(L, 1) /* close level>=1 → gone */
 	if len(L.openupval) != 1 || L.openupval[0] != keep || gone.open {

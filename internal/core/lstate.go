@@ -436,6 +436,12 @@ func (L *State) reallocStack(newsize int) {
 	copy(ns, L.stack)
 	L.stack = ns
 	L.stackLast = newsize
+	/* C correctstack: relocate open upvalue pointers into the new array. */
+	for _, uv := range L.openupval {
+		if uv != nil && uv.open {
+			uv.ptr = &L.stack[uv.idx]
+		}
+	}
 	// VM keeps a raw stkPtr into L.stack; force trap so luaV_execute
 	// reloads it after grow (needed for hookless path).
 	for ci := L.ci; ci != nil; ci = ci.prev {

@@ -150,19 +150,19 @@ CI 分三个作业，覆盖 Linux、macOS 与 Windows。`PUC-Lua suites` 作业�
 
 | 负载 | 比值 | 负载 | 比值 |
 | --- | ---: | --- | ---: |
-| startup | 2.44× | global | 2.29× |
-| nop | 1.80× | array | 2.39× |
-| intloop | 2.27× | hash | 1.73× |
-| floatloop | 2.55× | metaindex | 1.96× |
-| bitwise | 2.60× | ipairs | 1.99× |
-| fib | 1.57× | concat | 2.10× |
-| tailcall | 1.77× | strings | 1.30× |
-| call3 | 1.75× | sort | 1.76× |
-| upvalue | 1.71× | yield | 1.43× |
-| method | 2.09× | alloc | 1.94× |
-| pcall | 2.24× |  |  |
+| startup | 2.44× | global | 1.61× |
+| nop | 1.53× | array | 1.47× |
+| intloop | 1.34× | hash | 1.43× |
+| floatloop | 1.12× | metaindex | 1.39× |
+| bitwise | 1.15× | ipairs | 0.75× |
+| fib | 1.62× | concat | 1.52× |
+| tailcall | 1.45× | strings | 1.22× |
+| call3 | 1.64× | sort | 1.68× |
+| upvalue | 1.71× | yield | 1.15× |
+| method | 1.57× | alloc | 1.40× |
+| pcall | 2.16× |  |  |
 
-多数字节码密集行大约 1.3–2.5×。`strings`（1.30×）与 `yield`（1.43×）最接近 C：`string.format` 直接通过 `PrepBuffSize` + `strconv.AppendInt` 写入不逃逸的栈上 `luaL_Buffer`，并在分配前先查短串 intern 表。`startup` 付的是 Go 运行时的成本。
+多数字节码密集行大约 1.1–1.7×。`ipairs`（0.75×）比 C 更快。`floatloop`（1.12×）、`bitwise`/`yield`（1.15×）与 `strings`（1.22×）紧随其后：浮点算术留在 VM 热路径，短串拼接先拷进栈上缓冲区再查 intern 表，`string.format` 通过不逃逸的栈上 `luaL_Buffer` 写出。`startup` 付的是 Go 运行时的成本。
 
 ## 已知差异
 

@@ -19,33 +19,33 @@ ONLY="fib hash" sh bench/compare.sh /usr/local/bin/lua ./lua
 
 ## 根 README 里的那一次
 
-机器是 Intel Xeon（8 核），**PUC-Lua 5.3.4** 对比这棵树的 cgo 构建（Go 1.27）。`MIN_MS=600 REPS=7`；每一行 `p < 0.01`。golua 一侧 startup 的变异系数大约 12%，其余几行是几个百分点。`CGO_ENABLED=0` 的进程启动另计，不在这次运行里。
+机器是 Intel Xeon（8 核），**PUC-Lua 5.3.4** 对比这棵树的 cgo 构建（Go 1.27）。`MIN_MS=600 REPS=7`；每一行 `p < 0.01`。golua 一侧 startup 的变异系数大约 7%，其余几行是几个百分点。`CGO_ENABLED=0` 的进程启动另计，不在这次运行里。
 
 | 负载 | PUC-Lua | golua | 比值 | 实际在做的事 |
 | --- | ---: | ---: | ---: | --- |
-| startup | 1.18 ms | 2.89 ms | 2.44× | 新进程，没有脚本正文 |
-| nop | 22.3 ns | 40.2 ns | 1.80× | `return 0` |
-| intloop | 158 ms | 359 ms | 2.27× | 整数求和 |
-| floatloop | 237 ms | 604 ms | 2.55× | 浮点乘加 |
-| bitwise | 233 ms | 606 ms | 2.60× | 与、异或、移位 |
-| fib | 67.9 ms | 107 ms | 1.57× | 递归 Fibonacci |
-| tailcall | 154 ms | 272 ms | 1.77× | 倒计时尾调用 |
-| call3 | 221 ms | 386 ms | 1.75× | `return a + b + c` |
-| upvalue | 395 ms | 677 ms | 1.71× | `n = n + 1` |
-| method | 219 ms | 459 ms | 2.09× | `object:add(常数)` |
-| pcall | 90.7 ms | 204 ms | 2.24× | 对恒等函数做 `pcall` |
-| global | 180 ms | 412 ms | 2.29× | `_G.g = _G.g + i` |
-| array | 198 ms | 473 ms | 2.39× | 稠密整数键 |
-| hash | 192 ms | 331 ms | 1.73× | 短字符串键查找 |
-| metaindex | 138 ms | 272 ms | 1.96× | 稳定的整数字段 |
-| ipairs | 156 ms | 311 ms | 1.99× | 标准 `ipairs`，稠密数组 |
-| concat | 86.4 ms | 182 ms | 2.10× | 循环不改变的 `a .. b` |
-| strings | 71.8 ms | 93.1 ms | 1.30× | format、concat、gmatch |
-| sort | 71.0 ms | 125 ms | 1.76× | `table.sort`，比较函数是 Lua |
-| yield | 134 ms | 191 ms | 1.43× | `yield` 出 `1..n` 再求和 |
-| alloc | 121 ms | 234 ms | 1.94× | 四元构造器 |
+| startup | 1.09 ms | 2.66 ms | 2.44× | 新进程，没有脚本正文 |
+| nop | 22.4 ns | 34.3 ns | 1.53× | `return 0` |
+| intloop | 158 ms | 211 ms | 1.34× | 整数求和 |
+| floatloop | 215 ms | 242 ms | 1.12× | 浮点乘加 |
+| bitwise | 229 ms | 264 ms | 1.15× | 与、异或、移位 |
+| fib | 61.1 ms | 99.2 ms | 1.62× | 递归 Fibonacci |
+| tailcall | 150 ms | 217 ms | 1.45× | 倒计时尾调用 |
+| call3 | 217 ms | 357 ms | 1.64× | `return a + b + c` |
+| upvalue | 365 ms | 624 ms | 1.71× | `n = n + 1` |
+| method | 222 ms | 349 ms | 1.57× | `object:add(常数)` |
+| pcall | 86.7 ms | 187 ms | 2.16× | 对恒等函数做 `pcall` |
+| global | 163 ms | 262 ms | 1.61× | `_G.g = _G.g + i` |
+| array | 173 ms | 253 ms | 1.47× | 稠密整数键 |
+| hash | 174 ms | 249 ms | 1.43× | 短字符串键查找 |
+| metaindex | 137 ms | 191 ms | 1.39× | 稳定的整数字段 |
+| ipairs | 139 ms | 104 ms | 0.75× | 标准 `ipairs`，稠密数组 |
+| concat | 83.3 ms | 127 ms | 1.52× | 循环不改变的 `a .. b` |
+| strings | 73.9 ms | 90.2 ms | 1.22× | format、concat、gmatch |
+| sort | 69.9 ms | 118 ms | 1.68× | `table.sort`，比较函数是 Lua |
+| yield | 139 ms | 159 ms | 1.15× | `yield` 出 `1..n` 再求和 |
+| alloc | 127 ms | 177 ms | 1.40× | 四元构造器 |
 
-多数字节码密集行大约 1.3–2.5×。`strings`（1.30×）与 `yield`（1.43×）最接近 C：`string.format` 直接通过 `PrepBuffSize` + `strconv.AppendInt` 写入不逃逸的栈上 `luaL_Buffer`，并在分配前先查短串 intern 表。进程启动主要是 Go 运行时的成本。
+多数字节码密集行大约 1.1–1.7×。`ipairs`（0.75×）比 C 更快。`floatloop`（1.12×）、`bitwise`/`yield`（1.15×）与 `strings`（1.22×）紧随其后：浮点算术留在 VM 热路径，短串拼接先拷进栈上缓冲区再查 intern 表，`string.format` 通过不逃逸的栈上 `luaL_Buffer` 写出。进程启动主要是 Go 运行时的成本。
 
 ## run.sh
 
